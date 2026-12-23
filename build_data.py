@@ -275,8 +275,47 @@ def feedforward(M, parent, key, title, module, D, hidden, *, stream, orig_fc1=No
     return k
 
 
+MEANING = {"i2t": "how much each image position reads each text token",
+           "i2i": "image positions reading other image positions",
+           "t2i": "text tokens reading image positions",
+           "t2t": "text tokens reading other text tokens"}
+
+
+def quadrants(M, k, seq, n_heads):
+    """Blocks of the (queries x keys) score matrix, one per (query part, key part).
+    seq: parts in sequence order, dicts with name, n, q (Q source), k (K source), v (V source), sub, dead."""
+    offs, o = {}, 0
+    for p in seq:
+        offs[p["name"]] = o
+        o += p["n"]
+    total = o
+    cells = {}
+    for qp in seq:
+        for kp in seq:
+            code = f"{qp['name'][0]}2{kp['name'][0]}"
+            a, c = offs[qp["name"]], offs[kp["name"]]
+            cells[code] = [qp["name"], kp["name"]]
+            single = len(seq) == 1
+            M.node(k, code, f"{qp['name']}->{kp['name']}", "quad", code=code, status="C", stream="joint",
+                   desc=(f"Scores of the {qp['n']:,} {qp['name']} queries (rows {a}–{a + qp['n'] - 1}) against the "
+                         f"{kp['n']:,} {kp['name']} keys (columns {c}–{c + kp['n'] - 1}), for each of the {n_heads} heads: "
+                         f"{MEANING[code]}. "
+                         + ("The softmax of each query row runs over these keys only." if single else
+                            f"Each query row has one softmax over all {total:,} keys, so the weights in this block and in "
+                            f"the other key block of the same rows sum to 1 together.")),
+                   facts=[["query rows", f"{a}–{a + qp['n'] - 1} ({qp['n']:,} {qp['name']} tokens)"],
+                          ["key columns", f"{c}–{c + kp['n'] - 1} ({kp['n']:,} {kp['name']} tokens)"],
+                          ["size per head", f"{qp['n']:,} × {kp['n']:,}"],
+                          ["Q from", qp["q"]], ["K from", kp["k"]], ["V read with these weights", kp["v"]]]
+                         + ([["key sub-parts", ", ".join(f"{l} {n}" for l, n in kp["sub"])]] if kp.get("sub") else []),
+                   note=qp.get("dead"))
+            M.nodes[f"{k}/{code}"]["region"] = {"q": [a, a + qp["n"]], "k": [c, c + kp["n"]]}
+    return {"parts": [{"name": p["name"], "n": p["n"], "sub": p.get("sub"), "dead": bool(p.get("dead"))} for p in seq],
+            "cells": cells}
+
+
 def sdpa(M, parent, key, *, n_heads, hd, n_q, n_k, desc, extra=None, quadrants=None, scale=None,
-         mask=None, layout_key="sdpa"):
+         mask=None, layout_key="sdpa", seq=None):
     sc = scale or f"1/√{hd}"
     f = [["heads", f"{n_heads} × {hd}"], ["scale", sc], ["mask", mask or "none"]] + (extra or [])
     if quadrants:
@@ -292,6 +331,15 @@ def sdpa(M, parent, key, *, n_heads, hd, n_q, n_k, desc, extra=None, quadrants=N
        + (f" {mask}." if mask else ""), code="softmax")
     op(M, k, "weighted", "Weighted sum of V", "Attention weights times V; heads are then flattened back "
        f"to {n_heads * hd} channels.", code="·V")
+    if seq:
+        mx = globals()["quadrants"](M, k, seq, n_heads)
+        lk = layout_key + "_m" + "".join(f"_{p['name']}{p['n']}" + ("x" if p.get("dead") else "") for p in seq)
+        M.nodes[k]["layout"] = M.layout(lk, place={"scores": [1, 5.8], "softmax": [2, 5.8], "weighted": [3, 5.8]},
+                 ports={"q": ["Q", 0, 5.4], "k": ["K", 0, 6.4], "v": ["V", 2, 6.9], "out": ["out", 4, 5.8]},
+                 edges=[["@q", "scores", ""], ["@k", "scores", ""], ["scores", "softmax", ""],
+                        ["softmax", "weighted", "weights"], ["@v", "weighted", ""], ["weighted", "@out", ""]])
+        M.layouts[lk]["matrix"] = mx
+        return k
     M.layout(layout_key, place={"scores": [1, 0], "softmax": [2, 0], "weighted": [3, 0]},
              ports={"q": ["Q", 0, 0], "k": ["K", 0, 1], "v": ["V", 2, 1], "out": ["out", 4, 0]},
              edges=[["@q", "scores", ""], ["@k", "scores", ""], ["scores", "softmax", ""],
@@ -811,7 +859,10 @@ def flux_joint_attention(M, bk, b, ob, D, H, hd, NT, NI):
     sdpa(M, a, "sdpa", n_heads=H, hd=hd, n_q=NT + NI, n_k=NT + NI,
          desc="One attention over the joint sequence. Every token attends to every text and image token.",
          quadrants=f"text->text {NT}×{NT}, text->image {NT}×{NI}, image->text {NI}×{NT}, image->image {NI}×{NI}",
-         layout_key="sdpa_joint")
+         layout_key="sdpa_joint",
+         seq=[dict(name="text", n=NT, q="add_q_proj → norm_added_q (RoPE at position 0 = unchanged)",
+                   k="add_k_proj → norm_added_k (RoPE at position 0 = unchanged)", v="add_v_proj"),
+              dict(name="image", n=NI, q="to_q → norm_q → RoPE (row, col)", k="to_k → norm_k → RoPE (row, col)", v="to_v")])
     op(M, a, "split", "Split text / image", f"split_with_sizes([{NT}, {NI}]): first {NT} rows go to the text stream.", code="split")
     linear(M, a, "to_out", "Output projection (image)", f"{b}.attn.to_out.0", "Image-stream attention output projection "
            f"(to_out.0; to_out.1 is Dropout p=0). Head h feeds input columns [h·{hd}, (h+1)·{hd}).", stream="image",
@@ -869,7 +920,13 @@ def flux_single_block(M, gs, i, D, H, hd, NT, NI, hidden, last):
     op(M, a, "rope", "Apply RoPE to Q, K", "Same cos/sin as the double blocks; text positions are 0.", code="apply_rotary_emb")
     sdpa(M, a, "sdpa", n_heads=H, hd=hd, n_q=NT + NI, n_k=NT + NI, desc="Attention over the joint sequence.",
          quadrants=f"text->text {NT}×{NT}, text->image {NT}×{NI}, image->text {NI}×{NT}, image->image {NI}×{NI}",
-         layout_key="sdpa_joint")
+         layout_key="sdpa_joint",
+         seq=[dict(name="text", n=NT, q="to_q (shared) → norm_q, RoPE at position 0", k="to_k (shared) → norm_k, RoPE at position 0",
+                   v="to_v (shared)",
+                   dead=("Last single block: text rows are dropped right after this block, so these query rows do not "
+                         "reach the output.") if last else None),
+              dict(name="image", n=NI, q="to_q (shared) → norm_q → RoPE (row, col)", k="to_k (shared) → norm_k → RoPE (row, col)",
+                   v="to_v (shared)")])
     M.layout("flux_single_attn",
              place={"to_q": [1, 0], "to_k": [1, 1], "to_v": [1, 2], "norm_q": [2, 0], "norm_k": [2, 1], "rope": [3, 0.5],
                     "sdpa": [4, 1]},
@@ -900,7 +957,7 @@ def flux_single_block(M, gs, i, D, H, hd, NT, NI, hidden, last):
     op(M, bk, "res", "Gate + residual", "x ← x + gate_msa ⊙ proj_out(…).", code="+ gate·")
     op(M, bk, "split", "Split text / image", f"First {NT} rows back to text, the rest to image.", code="split")
     M.layout("flux_single",
-             place={"concat_in": [1, 1], "norm": [2, 1], "attn": [3, 0], "proj_mlp": [3, 2], "act_mlp": [4, 2],
+             place={"concat_in": [1, 1], "norm": [2, 1], "attn": [3, -1.7, 1, 2.7], "proj_mlp": [3, 2], "act_mlp": [4, 2],
                     "concat_mid": [5, 1], "proj_out": [6, 1], "res": [7, 1], "split": [8, 1]},
              ports={"img": [f"image {NI}×{D}", 0, 0.5], "txt": [f"text {NT}×{D}", 0, 1.5], "temb": ["temb", 1, 0],
                     "img_out": ["image out", 9, 0.5], "txt_out": ["text out", 9, 1.5]},
@@ -1130,7 +1187,8 @@ def sd_block(M, g, i, D, H, hd, NT, NI, hidden, is_dual, is_last):
             M.node(a2, nm, t, "norm", module=f"{b}.attn2.{nm}", stream="image", orig={"key": ok},
                    desc="RMSNorm per head over 64 dims, learned scale, eps 1e-6.")
         sdpa(M, a2, "sdpa", n_heads=H, hd=hd, n_q=NI, n_k=NI, desc="image->image attention only.",
-             quadrants=f"image->image {NI}×{NI}", layout_key="sdpa_img")
+             quadrants=f"image->image {NI}×{NI}", layout_key="sdpa_img",
+             seq=[dict(name="image", n=NI, q="attn2.to_q → attn2.norm_q", k="attn2.to_k → attn2.norm_k", v="attn2.to_v")])
         linear(M, a2, "to_out", "Output projection (attn2)", f"{b}.attn2.to_out.0",
                f"Head h feeds input columns [h·{hd}, (h+1)·{hd}).", stream="image", orig={"key": f"{ob}.x_block.attn2.proj"},
                heads={"n": H, "d": hd, "axis": 1}, code="to_out.0", expect=[D, D])
@@ -1168,7 +1226,7 @@ def sd_block(M, g, i, D, H, hd, NT, NI, hidden, is_dual, is_last):
              ["norm2", "mod2", ""], ["mod2", "ff", ""], ["ff", "res_ff", ""], ["norm1", "mod2", "shift/scale_mlp", "cond"],
              ["res_ff", "@img_out", ""]]
     if is_dual:
-        place.update({"attn2": [4, 0], "res_attn2": [5, 0]})
+        place.update({"attn2": [4, -1.7, 1, 2.7], "res_attn2": [5, 0]})
         edges += [["norm1", "attn2", "x̂₂ (msa2)"], ["attn2", "res_attn2", ""], ["res_attn", "res_attn2", "residual", "res"],
                   ["norm1", "res_attn2", "gate_msa2", "cond"], ["res_attn2", "norm2", ""], ["res_attn2", "res_ff", "residual", "res"]]
     else:
@@ -1225,7 +1283,12 @@ def sd_joint_attention(M, bk, b, ob, D, H, hd, NT, NI, is_last):
          desc="One attention over the joint sequence. The concatenation order does not change the result: there is no "
               "mask and no position term inside this attention (positions were added at the input).",
          quadrants=f"image->image {NI}×{NI}, image->text {NI}×{NT}, text->image {NT}×{NI}, text->text {NT}×{NT}",
-         layout_key="sdpa_joint_sd")
+         layout_key="sdpa_joint_sd",
+         seq=[dict(name="image", n=NI, q="to_q → norm_q", k="to_k → norm_k", v="to_v"),
+              dict(name="text", n=NT, q="add_q_proj → norm_added_q", k="add_k_proj → norm_added_k", v="add_v_proj",
+                   sub=[["CLIP", 77], ["T5", NT - 77]],
+                   dead=("Block 23 (context_pre_only): text query rows are discarded after attention, so this block has "
+                         "no effect on the output.") if is_last else None)])
     op(M, a, "split", "Split image / text", f"First {NI} rows → image stream, last {NT} → text stream" +
        (" (discarded in this block)." if is_last else "."), code="split")
     linear(M, a, "to_out", "Output projection (image)", f"{b}.attn.to_out.0",

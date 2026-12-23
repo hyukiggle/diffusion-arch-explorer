@@ -147,6 +147,22 @@ body.treeopen .tree{display:block}
 .box.came>rect.b{animation:came 1.2s ease}
 @keyframes pulse{50%{fill:var(--acc)}}
 @keyframes came{0%,40%{stroke:var(--acc);stroke-width:6;stroke-opacity:1}}
+.box.k-quad>rect.b{fill:var(--f-norm);stroke:var(--ink);stroke-opacity:.8;stroke-width:1.4}
+.box.q-i2t>rect.b,.mcell.q-i2t rect{fill:var(--f-att)}
+.box.q-t2i>rect.b,.mcell.q-t2i rect{fill:var(--f-mod)}
+.box.k-quad.dead>rect.b{fill:var(--bg);stroke-dasharray:4 4}
+.box.k-quad text.t{font-size:18px}
+.box.k-quad.marked>rect.b{stroke:var(--mark);stroke-width:3}
+.box.k-quad.sel>rect.b{stroke:var(--acc);stroke-width:4}
+.mcell rect{fill:var(--f-norm);stroke:var(--ink);stroke-opacity:.6;stroke-width:1}
+.mcell.dead rect{fill:var(--bg);stroke-dasharray:3 3}
+.mcell text{font-size:11px;font-family:var(--mono);fill:var(--ink)}
+.mcell:hover rect{stroke:var(--acc);stroke-width:2.5;stroke-opacity:1}
+.maxes text{fill:var(--ink);font-size:13.5px;font-family:var(--sans)}
+.maxes text.n,.maxes text.sl{fill:var(--mute);font-size:12.5px}
+.maxes text.mt{font-family:var(--disp);font-weight:600;font-size:16px}
+.maxes text.cap{fill:var(--mute);font-size:12.5px}
+.maxes line.sub{stroke:var(--ink);stroke-opacity:.45;stroke-dasharray:4 3}
 .port rect{fill:var(--bg);stroke:var(--mute);stroke-opacity:.6;rx:17}
 .port text{fill:var(--mute);font-size:12px;font-family:var(--sans)}
 .frame rect{fill:var(--zone);fill-opacity:.55;stroke:var(--line)}

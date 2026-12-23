@@ -5,6 +5,13 @@ and single attention heads. Components can be marked as research targets and exp
 
 Open `index.html` in a browser (works from `file://`; no server needed).
 
+Every attention box shows a small query × key score matrix (text->text, text->image, image->text, image->image).
+Opening *Scaled dot-product attention* shows it full size; each block of the matrix can be selected and marked,
+and its token rows and columns are exported with it (`region=dict(query_rows=[a, b], key_cols=[c, d])`).
+The text band is drawn wider than its share of the sequence (FLUX 11.1%, SD3.5 7.5%) so it can be clicked;
+the view says so. Blocks whose query rows are thrown away (FLUX single block 37 and SD3.5 block 23, text queries)
+are drawn dashed and marked discarded.
+
 ## Files
 
 | file | role |

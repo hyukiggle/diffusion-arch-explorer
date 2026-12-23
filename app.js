@@ -10,7 +10,7 @@ const CW = 246, CH = 106, BW = 186, BH = 66, PW = 156, PH = 34;
 const REDUCED = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
 const STORE = 'archx.v1';
 const KIND = { model: 'model', encoder: 'encoder', dit: 'transformer', group: 'repeated blocks', block: 'block', attention: 'attention',
-  mlp: 'MLP', norm: 'norm', mod: 'modulation', linear: 'linear', qkv: 'projection', embed: 'embedding', op: 'operation', slice: 'weight slice' };
+  mlp: 'MLP', norm: 'norm', mod: 'modulation', linear: 'linear', qkv: 'projection', embed: 'embedding', op: 'operation', slice: 'weight slice', quad: 'attention region' };
 const STATUS = { W: 'Checked in weights', C: 'Checked in code', I: 'Inferred' };
 const STATUS_LONG = {
   W: 'Module path and shape read from the safetensors headers of the local checkpoint.',
@@ -153,6 +153,7 @@ function entry(model, id) {
     op_inside: n.module ? null : (parentMod ? moduleStr(parentMod).rest : null),
     original: origStr(m, n) || null,
     shape: n.shape || null, kind: n.kind, status: n.status,
+    region: n.region ? { query_rows: n.region.q, key_cols: n.region.k } : null,
   };
 }
 function toggleMark(model, id) {
@@ -170,6 +171,23 @@ function toggleMark(model, id) {
 // ------------------------------------------------------------------------------------------------
 // layout
 // ------------------------------------------------------------------------------------------------
+// proportional split of the score matrix; a small band is drawn at least minF wide so it can be clicked
+function matrixGeom(mx, x0, y0, W, H, minF) {
+  const tot = mx.parts.reduce((a, p) => a + p.n, 0);
+  const raw = mx.parts.map(p => p.n / tot);
+  let fr = raw;
+  if (fr.length > 1) { fr = fr.map(f => Math.max(f, minF)); const t = fr.reduce((a, b) => a + b, 0); fr = fr.map(f => f / t); }
+  const xs = [], ys = [];
+  let ax = x0, ay = y0;
+  fr.forEach(f => { xs.push([ax, W * f]); ax += W * f; ys.push([ay, H * f]); ay += H * f; });
+  const idx = Object.fromEntries(mx.parts.map((p, i) => [p.name, i]));
+  const cells = Object.entries(mx.cells).map(([code, [qn, kn]]) => {
+    const r = idx[qn], c = idx[kn];
+    return { code, x: xs[c][0], y: ys[r][0], w: xs[c][1], h: ys[r][1], dead: mx.parts[r].dead };
+  });
+  return { xs, ys, cells, clamped: raw.some((f, i) => Math.abs(f - fr[i]) > 0.005), raw, tot };
+}
+const MX = { x: 150, y: 78, w: 560, h: 430 };
 function layoutOf(m, view) {
   const ids = kids(m, view);
   const L = view.layout && m.layouts[view.layout];
@@ -183,7 +201,16 @@ function layoutOf(m, view) {
   if (L) {
     let maxR = 0;
     const loose = [];
+    if (L.matrix) {
+      const g = matrixGeom(L.matrix, MX.x, MX.y, MX.w, MX.h, 0.2);
+      for (const c of g.cells) {
+        const id = `${view.id}/${c.code}`;
+        if (ids.includes(id)) items.set(c.code, { key: c.code, id, x: c.x, y: c.y, w: c.w, h: c.h, cell: true, dead: c.dead });
+      }
+      frames.push({ matrix: L.matrix, g, x: MX.x - 150, y: MX.y - 76, x2: MX.x + MX.w + 10, y2: MX.y + MX.h + 46 });
+    }
     for (const id of ids) {
+      if (items.has(keyOf(id))) continue;
       const p = L.place[keyOf(id)];
       if (p) { put(keyOf(id), id, p[0], p[1], p[2], p[3]); maxR = Math.max(maxR, p[1] + (p[3] || 1) - 1); } else loose.push(id);
     }
@@ -316,14 +343,75 @@ function boxMeta(m, n) {
   if (n.shape && n.shape.length === 2 && !n.slice) bits.push(`${n.shape[1]}→${n.shape[0]}`);
   else if (n.slice) bits.push(`${n.slice.range[1] - n.slice.range[0]} ${n.slice.axis ? 'cols' : 'rows'}`);
   if (n.params && n.kind !== 'linear' && n.kind !== 'qkv' && !n.slice) bits.push(fmtN(n.params));
+  if (n.region) bits.push(`${n.region.q[1] - n.region.q[0]}×${n.region.k[1] - n.region.k[0]}`);
   if (n.stream && n.stream !== 'cond') bits.push(n.stream);
   return bits.join(' · ');
+}
+function drawMatrixAxes(f) {
+  const { matrix: mx, g } = f;
+  let s = `<g class="maxes"><text class="mt" x="${MX.x}" y="${MX.y - 52}">Attention scores, queries × keys (each head)</text>`;
+  mx.parts.forEach((p, i) => {
+    const [x, w] = g.xs[i], [y, h] = g.ys[i];
+    s += `<text x="${x + w / 2}" y="${MX.y - 26}" text-anchor="middle">${esc(p.name)} keys</text>`;
+    s += `<text x="${x + w / 2}" y="${MX.y - 10}" text-anchor="middle" class="n">${p.n.toLocaleString('en-US')}</text>`;
+    s += `<text x="${MX.x - 12}" y="${y + h / 2 - 3}" text-anchor="end">${esc(p.name)} queries</text>`;
+    s += `<text x="${MX.x - 12}" y="${y + h / 2 + 13}" text-anchor="end" class="n">${p.n.toLocaleString('en-US')}</text>`;
+    let acc = 0;
+    (p.sub || []).forEach(([lab, n], j) => {
+      const fx = x + w * acc / p.n, fy = y + h * acc / p.n, fw = w * n / p.n, fh = h * n / p.n;
+      if (j) s += `<line class="sub" x1="${fx}" y1="${MX.y}" x2="${fx}" y2="${MX.y + MX.h}"/><line class="sub" x1="${MX.x}" y1="${fy}" x2="${MX.x + MX.w}" y2="${fy}"/>`;
+      s += `<text class="sl" x="${fx + fw / 2}" y="${MX.y + MX.h + 16}" text-anchor="middle">${esc(lab)} ${n}</text>`;
+      acc += n;
+    });
+  });
+  const first = mx.parts[0].name, last = mx.parts[mx.parts.length - 1].name;
+  const note = mx.parts.length > 1
+    ? `Token order as in the code: ${first} first, then ${last}.` + (g.clamped ? ` Bands not to scale: ${mx.parts.map((p, i) => `${p.name} ${(g.raw[i] * 100).toFixed(1)}%`).join(', ')} of the sequence.` : '')
+    : 'Only image tokens take part in this attention.';
+  s += `<text class="cap" x="${MX.x - 150}" y="${MX.y + MX.h + 40}">${esc(note)}</text></g>`;
+  return s;
+}
+function drawCell(m, it) {
+  const n = node(m, it.id);
+  const cls = ['box', 'cell', 'k-quad', 'q-' + n.code];
+  if (it.dead) cls.push('dead');
+  const cx = it.x + it.w / 2, cy = it.y + it.h / 2;
+  const r = n.region, sz = `${(r.q[1] - r.q[0]).toLocaleString('en-US')} × ${(r.k[1] - r.k[0]).toLocaleString('en-US')}`;
+  const lines = [[n.code, 't']];
+  if (it.h >= 60 && it.w >= 90) lines.push([n.title, 'm']);
+  if (it.h >= 44) lines.push([it.dead ? 'discarded' : sz, 'm']);
+  let s = `<g class="${cls.join(' ')}" data-id="${esc(n.id)}" tabindex="0" role="button" aria-label="${esc(n.title)} block of the attention scores">`;
+  s += `<title>${esc(n.title)} — ${esc(sz)}</title>`;
+  s += `<rect class="halo" x="${it.x + 3}" y="${it.y + 3}" width="${it.w - 6}" height="${it.h - 6}" opacity="0"/>`;
+  s += `<rect class="b" x="${it.x}" y="${it.y}" width="${it.w}" height="${it.h}"/>`;
+  const y0 = cy - (lines.length - 1) * 9;
+  lines.forEach(([t, c], i) => { s += `<text class="${c}" x="${cx}" y="${y0 + i * 18 + 5}" text-anchor="middle">${esc(trunc(t, it.w - 10, c === 't' ? 9 : 6.6))}</text>`; });
+  if (it.w > 60 && it.h > 40) s += `<g class="star" data-star="1" transform="translate(${it.x + it.w - 15},${it.y + 15})"><rect x="-13" y="-13" width="26" height="26"/><path d="${STAR}"/></g>`;
+  return s + '</g>';
+}
+// small matrix inside a tall attention box, so the quadrants are visible from the block view
+function drawMini(m, n, it, top) {
+  const sd = node(m, n.id + '/sdpa');
+  const L = sd && sd.layout && m.layouts[sd.layout];
+  if (!L || !L.matrix) return '';
+  const y0 = top + 16, size = Math.min(it.w - 40, it.y + it.h - 24 - y0);
+  if (size < 70) return '';
+  const x0 = it.x + (it.w - size) / 2 + 6;
+  const g = matrixGeom(L.matrix, x0, y0, size, size, 0.22);
+  let s = `<text class="m" x="${x0 - 4}" y="${y0 - 6}">scores: query × key</text>`;
+  for (const c of g.cells) {
+    s += `<g class="mcell q-${c.code}${c.dead ? ' dead' : ''}" data-reveal="${esc(sd.id + '/' + c.code)}"><title>${esc(c.code)}: open this block of the scores</title>` +
+      `<rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}"/>` +
+      (c.w > 26 && c.h > 16 ? `<text x="${c.x + c.w / 2}" y="${c.y + c.h / 2 + 4}" text-anchor="middle">${esc(c.code)}</text>` : '') + '</g>';
+  }
+  return s;
 }
 const STAR = 'M0,-6.5 L1.9,-2.1 6.5,-2 2.9,1.1 4,5.8 0,3.2 -4,5.8 -2.9,1.1 -6.5,-2 -1.9,-2.1Z';
 
 function drawDiagram(m, view, lay) {
   const parts = [];
   for (const f of lay.frames) {
+    if (f.matrix) { parts.push(drawMatrixAxes(f)); continue; }
     parts.push(`<g class="frame"><rect x="${f.x}" y="${f.y}" width="${f.x2 - f.x}" height="${f.y2 - f.y}" rx="10"/>` +
       `<text x="${f.x + 12}" y="${f.y + 19}">${esc(f.label)}</text></g>`);
   }
@@ -333,6 +421,7 @@ function drawDiagram(m, view, lay) {
       (e.label ? `<text x="${e.mx}" y="${e.my - 5}" text-anchor="middle">${esc(e.label)}</text>` : '') + '</g>');
   }
   for (const it of lay.items.values()) {
+    if (it.cell) { parts.push(drawCell(m, it)); continue; }
     if (it.port) {
       parts.push(`<g class="port"><rect x="${it.x}" y="${it.y}" width="${it.w}" height="${it.h}" rx="17"/>` +
         `<text x="${it.x + it.w / 2}" y="${it.y + it.h / 2 + 4}" text-anchor="middle">${esc(trunc(it.label, it.w - 14, 6.4))}</text></g>`);
@@ -361,7 +450,9 @@ function drawDiagram(m, view, lay) {
     s += `<text class="t" x="${tx}" y="${ty}">${esc(trunc(bt, avail, 8.2))}</text>`;
     s += `<text class="c" x="${tx}" y="${ty + 18}">${esc(trunc(n.code, avail + 16, 7.4))}</text>`;
     s += `<text class="m" x="${tx}" y="${ty + 35}">${esc(trunc(boxMeta(m, n), it.w - (tx - it.x) - (nk ? 44 : 12), 6.6))}</text>`;
-    if (tall && n.desc) {
+    const mini = tall && n.kind === 'attention' ? drawMini(m, n, it, ty + 46) : '';
+    if (mini) s += mini;
+    else if (tall && n.desc) {
       const words = n.desc.split(' '), lines = [];
       let line = '';
       for (const w of words) { if ((line + ' ' + w).length * 6.6 > it.w - 24) { lines.push(line); line = w; } else line = line ? line + ' ' + w : w; }
@@ -701,6 +792,7 @@ function renderDetail() {
   if (n.orig) rows.push(['Original checkpoint', `<code>${esc(origStr(m, n))}</code><br><span style="color:var(--mute)">${esc(m.origFile ? m.origFile[0] : '')}</span>`]);
   if (n.params) rows.push(['Parameters', `${n.params.toLocaleString('en-US')} (${fmtN(n.params)})`]);
   if (n.io) rows.push(['Tensor shapes', `${esc(n.io)}<br><span style="color:var(--mute)">at ${esc(m.shapesAt)}</span>`]);
+  if (n.region) rows.push(['Score block', `rows ${n.region.q[0]}:${n.region.q[1]} × cols ${n.region.k[0]}:${n.region.k[1]}`]);
   if (n.heads && !n.synthetic) rows.push(['Heads', `${n.heads.n} × ${n.heads.d}, along ${n.heads.axis ? 'input columns' : 'output rows'}`]);
   for (const [k, v] of n.facts || []) rows.push([esc(k), esc(v)]);
   rows.push(['Research id', `<code>${esc(uid(st.model, id))}</code>`]);
@@ -743,7 +835,7 @@ function renderTree() {
 }
 function kindColor(n) {
   return { attention: 'var(--f-att)', mlp: 'var(--f-mlp)', mod: 'var(--f-mod)', norm: 'var(--f-norm)', embed: 'var(--f-emb)', group: 'var(--f-grp)',
-    encoder: 'var(--f-enc)', dit: 'var(--strip)', qkv: 'var(--q)', op: 'transparent', block: 'var(--f-blk)' }[n.kind] || 'var(--f-linear)';
+    encoder: 'var(--f-enc)', dit: 'var(--strip)', qkv: 'var(--q)', op: 'transparent', block: 'var(--f-blk)', quad: 'var(--f-att)' }[n.kind] || 'var(--f-linear)';
 }
 $('#tree').addEventListener('click', e => {
   const tw = e.target.closest('[data-tw]');
@@ -792,10 +884,12 @@ function exportPy() {
     '# component: attribute of the diffusers pipeline (pipe.transformer, pipe.text_encoder, ...)\n' +
     '# module: name in getattr(pipe, component).named_modules(); weight_slice: rows/cols of that weight\n' +
     '# op_inside: parameter-free step inside that module (hook the module and recompute)\n' +
+    '# region: [start, end) query rows and key columns of the attention score matrix (token index)\n' +
     'TARGETS = [\n';
   for (const e of rows) {
     s += `    dict(model=${py(e.model)}, component=${py(e.component)}, module=${py(e.module)}, weight_slice=${py(e.weight_slice)},\n` +
-      `         op_inside=${py(e.op_inside)}, original=${py(e.original)},\n         title=${py(e.title)}, path=${py(e.path)}),\n`;
+      `         op_inside=${py(e.op_inside)}, original=${py(e.original)},` + (e.region ? ` region=dict(query_rows=${py(e.region.query_rows)}, key_cols=${py(e.region.key_cols)}),` : '') +
+      `\n         title=${py(e.title)}, path=${py(e.path)}),\n`;
   }
   s += ']\n\n' +
     'def resolve(pipe, t):\n' +
@@ -914,6 +1008,8 @@ svg.addEventListener('click', e => {
   if (drag && drag.moved) return;
   const g = e.target.closest('.box');
   if (!g) return;
+  const rv = e.target.closest('[data-reveal]');
+  if (rv) { reveal(st.model, rv.dataset.reveal); return; }
   if (e.target.closest('[data-star]')) { toggleMark(st.model, g.dataset.id); return; }
   activate(g.dataset.id);
 });
@@ -978,5 +1074,5 @@ function start(d) {
 }
 const hot = window.claude?.hot;
 if (hot && hot.ready) hot.ready(start); else start(hot?.data ?? {});
-window.__archx = { st, MODELS, node, kids, path, activate, goView, reveal, switchTo, siblingStep, blockStep, toggleMark, exportJSON, exportPy, search, up, layoutOf, entry };
+window.__archx = { st, MODELS, node, kids, path, activate, goView, reveal, switchTo, switchModel, siblingStep, blockStep, toggleMark, exportJSON, exportPy, search, up, layoutOf, entry };
 }
