@@ -220,7 +220,49 @@ dd{margin:0;overflow-wrap:anywhere}
 #rlist .x{grid-row:1/span 3;grid-column:2;min-height:32px;align-self:start}
 #rlist .empty{color:var(--mute);font-size:14px;padding:4px 8px 10px;display:block}
 .mtag{font-size:11.5px;font-weight:500;padding:0 6px;border-radius:8px;background:var(--zone);margin-left:4px}
-.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;z-index:60;font-size:14px}
+.box.ingroup>rect.b{stroke:var(--mark);stroke-width:2.4;stroke-dasharray:6 3;stroke-opacity:1}
+.ingrp{font-size:14px;color:var(--mute);margin:4px 0 8px}
+.linkish{border:0;background:transparent;padding:0;min-height:0;color:var(--acc);text-decoration:underline;font:inherit}
+#rlist li.grp .rp{grid-column:1}
+.gmini{grid-column:1;display:grid;gap:1px;height:12px;margin-top:3px}
+.gmini i{background:var(--zone);border-radius:1px;outline:1px solid var(--line);outline-offset:-1px}
+.gmini i.on{background:var(--mark);outline-color:var(--mark)}
+.gmini i.cut{box-shadow:-2px 0 0 var(--ink)}
+.gdlg{position:fixed;inset:0;z-index:65;background:rgba(5,8,20,.45);display:flex;align-items:flex-start;justify-content:center;padding:6vh 16px;overflow:auto}
+.gbox{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 70px rgba(0,0,0,.4);width:min(1080px,100%);padding:18px 22px 16px}
+.ghead{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
+.ghead h2{margin:0;font:600 22px/1.2 var(--disp)}
+.gsub{color:var(--mute);font-size:14.5px;margin-top:2px}.gsub b{color:var(--ink)}
+.gx{font-size:20px;min-width:40px}
+.gquick{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:14px 0 10px}
+.gquick label{display:flex;gap:6px;align-items:center;font-size:14px;color:var(--mute)}
+.gquick input,.gfoot input{font:14px var(--mono);min-height:36px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);padding:2px 8px}
+#gn{width:64px}
+.gsep{width:1px;align-self:stretch;background:var(--line);margin:0 4px}
+.gstrip{display:flex;gap:10px;margin-top:6px}
+.gseg{min-width:0}
+.glab{font-size:13.5px;font-weight:600;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.glab span{color:var(--mute);font-weight:400}
+.gcells{display:grid;gap:2px}
+.gc{min-height:44px;padding:0;border-radius:3px;background:var(--zone);border:1px solid var(--line);touch-action:none}
+.gc.on{background:var(--mark);border-color:var(--mark)}
+.gc.na{background:repeating-linear-gradient(45deg,transparent 0 3px,var(--line) 3px 4px);cursor:not-allowed;opacity:.7}
+.gc:hover:not(.na){border-color:var(--acc)}
+.gnums{display:grid;font:11.5px var(--mono);color:var(--mute);margin-top:2px}.gnums span{text-align:center;overflow:visible;white-space:nowrap}
+.ghint{color:var(--mute);font-size:13.5px;margin:8px 0}
+.gsum{display:flex;flex-direction:column;gap:4px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:14px}
+.gsum code{white-space:pre;font-size:12.5px;color:var(--mute);overflow-x:auto}
+.gbox h3{font-size:14px;margin:14px 0 6px}
+.gothers{display:flex;flex-direction:column;gap:5px}
+.grow{display:grid;grid-template-columns:minmax(90px,200px) 1fr;gap:10px;align-items:center;font-size:13.5px}
+.grow>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.grow .gmini{grid-column:2;height:14px;margin:0}
+.gfoot{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}
+.gfoot label{display:flex;gap:6px;align-items:center;font-size:14px;color:var(--mute)}#gname{width:min(280px,60vw)}
+.gsp{flex:1}
+.gfoot .primary{background:var(--strip);color:#fff;border-color:var(--strip)}
+.gfoot .primary:disabled{opacity:.45;cursor:not-allowed}
+.gdel{color:var(--mark)}
+@media (max-width:760px){.gstrip{flex-direction:column}.gbox{padding:14px}.gc{min-height:36px}}
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;z-index:80;font-size:14px}
 .copybox{position:fixed;inset:10% 10%;z-index:70;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:8px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
 .copybox textarea{flex:1;font-family:var(--mono);font-size:12.5px;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:8px}
 #loading{position:fixed;inset:auto 0 45% 0;text-align:center;color:var(--mute)}

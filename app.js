@@ -113,13 +113,13 @@ function crumbTitle(n) { return n.title; }
 // ------------------------------------------------------------------------------------------------
 // state
 // ------------------------------------------------------------------------------------------------
-const st = { model: ORDER[0], per: {}, research: [], mode: 'detail', expanded: {} };
+const st = { model: ORDER[0], per: {}, research: [], groups: [], mode: 'detail', expanded: {} };
 for (const k of ORDER) { st.per[k] = { view: MODELS[k].root, sel: MODELS[k].root }; st.expanded[k] = new Map(); }
 const M = () => MODELS[st.model];
 const P = () => st.per[st.model];
 
 function save() {
-  const data = { model: st.model, per: st.per, research: st.research };
+  const data = { model: st.model, per: st.per, research: st.research, groups: st.groups };
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (e) { /* storage may be unavailable */ }
 }
 function load(extra) {
@@ -131,6 +131,7 @@ function load(extra) {
     if (p && node(MODELS[k], p.view) && node(MODELS[k], p.sel)) st.per[k] = { view: p.view, sel: p.sel };
   }
   if (Array.isArray(d.research)) st.research = d.research.filter(r => MODELS[r.model] && node(MODELS[r.model], r.id));
+  if (Array.isArray(d.groups)) st.groups = d.groups.filter(g => MODELS[g.model] && node(MODELS[g.model], g.base) && Array.isArray(g.layers));
   if (d.model && MODELS[d.model]) st.model = d.model;
   const h = location.hash.slice(1);
   if (MODELS[h]) st.model = h;
@@ -166,6 +167,213 @@ function toggleMark(model, id) {
   renderDetail();
   renderTree();
   renderCtx();
+}
+
+// ------------------------------------------------------------------------------------------------
+// layer groups: the same part in many blocks
+// ------------------------------------------------------------------------------------------------
+// The layer axis of a selection: every block of its repeated group, or for a DiT block all DiT block
+// groups in order (FLUX: double 0-18 then single 19-56). rel is the path of the part inside a block.
+function layerAxis(m, id) {
+  const a = path(m, id).slice().reverse().find(n => { const par = node(m, n.parent); return par && par.kind === 'group' && kids(m, par).length > 1; });
+  if (!a) return null;
+  const G = node(m, a.parent), par = node(m, G.parent);
+  let groups = [G];
+  if (par && par.kind === 'dit') groups = kids(m, par).map(k => node(m, k)).filter(n => n.kind === 'group' && kids(m, n).length > 1);
+  let start = 0;
+  const segs = groups.map(g => { const b = kids(m, g); const sg = { gid: g.id, title: g.title, code: g.code, start, blocks: b }; start += b.length; return sg; });
+  return { rel: id.slice(a.id.length), segs, n: start, layers: segs.flatMap(sg => sg.blocks) };
+}
+const layerTarget = (m, ax, i) => { const id = ax.layers[i] + ax.rel; return node(m, id) ? id : null; };
+function groupTargets(g) {
+  const m = MODELS[g.model], ax = layerAxis(m, g.base);
+  return ax ? g.layers.map(i => layerTarget(m, ax, i)).filter(Boolean) : [];
+}
+function rangeStr(list) {
+  const a = [...list].sort((x, y) => x - y), out = [];
+  for (let i = 0; i < a.length; i++) {
+    let j = i;
+    while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+    out.push(j > i ? `${a[i]}–${a[j]}` : `${a[i]}`);
+    i = j;
+  }
+  return out.join(', ');
+}
+// "0-9, 15, 38-" -> indices (open ends run to the edge); null if unreadable
+function parseRange(txt, n) {
+  const out = new Set();
+  for (const part of txt.split(/[,\s]+/).filter(Boolean)) {
+    const mm = part.match(/^(\d*)[-–:](\d*)$/) || part.match(/^(\d+)$/);
+    if (!mm || (mm[1] === '' && mm[2] === '')) return null;
+    const single = mm.length === 2;
+    const lo = mm[1] === '' ? 0 : +mm[1], hi = single ? lo : (mm[2] === '' ? n - 1 : +mm[2]);
+    if (lo > hi || hi >= n) return null;
+    for (let i = lo; i <= hi; i++) out.add(i);
+  }
+  return out;
+}
+const inGroups = (model, id) => st.groups.filter(g => g.model === model && groupTargets(g).includes(id));
+function groupEntry(g) {
+  const m = MODELS[g.model], ax = layerAxis(m, g.base), n = node(m, g.base);
+  const ts = groupTargets(g).map(id => entry(g.model, id));
+  return {
+    name: g.name, model: g.model, part: n.title, explorer_part: ax.rel.replace(/^\//, '').replace(/\//g, '.') || '(whole block)',
+    layers: g.layers.filter(i => layerTarget(m, ax, i)).sort((a, b) => a - b),
+    layer_axis: ax.segs.map(sg => `${sg.code} ${sg.start}-${sg.start + sg.blocks.length - 1}`).join(', '),
+    component: ts[0]?.component ?? null,
+    modules: ts.map(e => e.module || e.op_inside),
+    op_inside: ts.some(e => !e.module),
+    weight_slice: ts.some(e => e.weight_slice) ? ts.map(e => e.weight_slice) : null,
+    region: ts[0]?.region ?? null,
+    targets: ts,
+  };
+}
+function afterGroupsChange() { save(); refreshMarks(); renderResearch(); renderDetail(); renderCtx(); }
+
+// ---- layer picker dialog ----
+let dlg = null;   // { model, base, ax, on:Set, gid, name, auto }
+function openGroup(model, base, gid) {
+  const m = MODELS[model], ax = layerAxis(m, base);
+  if (!ax) return;
+  const g = gid && st.groups.find(x => x.gid === gid);
+  let on;
+  if (g) on = new Set(g.layers);
+  else { on = new Set(); ax.layers.forEach((_, i) => { if (layerTarget(m, ax, i) === base) on.add(i); }); }
+  dlg = { model, base, ax, on, gid: g ? g.gid : null, name: g ? g.name : '', auto: !g, back: document.activeElement };
+  closePop();
+  let el = $('.gdlg');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'gdlg';
+    el.innerHTML = '<div class="gbox" role="dialog" aria-modal="true" aria-labelledby="gtitle"></div>';
+    document.body.appendChild(el);
+    el.addEventListener('click', onGroupClick);
+    el.addEventListener('pointerdown', onGroupDown);
+    el.addEventListener('input', e => { if (e.target.id === 'gname') { dlg.name = e.target.value; dlg.auto = false; } });
+    el.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') closeGroup();
+      else if (e.key === 'Enter' && e.target.id === 'grange') { applyRange(); e.preventDefault(); }
+    });
+  }
+  renderGroup(true);
+}
+function closeGroup() { const back = dlg?.back; $('.gdlg')?.remove(); dlg = null; back?.focus?.(); }
+function autoName() {
+  const n = node(MODELS[dlg.model], dlg.base), L = [...dlg.on];
+  return `${n.code} ${L.length ? rangeStr(L) : 'none'}`;
+}
+function renderGroup(first) {
+  const m = MODELS[dlg.model], { ax, on } = dlg, n = node(m, dlg.base);
+  if (dlg.auto) dlg.name = autoName();
+  const avail = ax.layers.map((_, i) => !!layerTarget(m, ax, i));
+  const nAvail = avail.filter(Boolean).length;
+  // titles of the part in each block group (the same path can mean different things, e.g. FLUX to_q)
+  const titles = ax.segs.map(sg => [sg, [...new Set(sg.blocks.map(b => node(m, b + ax.rel)).filter(Boolean).map(x => x.title))]]).filter(([, t]) => t.length);
+  const differ = new Set(titles.flatMap(([, t]) => t)).size > 1;
+  let h = `<div class="ghead"><div><h2 id="gtitle">Select layers</h2><div class="gsub">${esc(m.title)} · <b>${esc(n.title)}</b> <code>${esc(ax.rel.replace(/^\//, '') || '(whole block)')}</code> in every block</div></div>` +
+    `<button class="gx" data-g="close" aria-label="Close">×</button></div>`;
+  h += '<div class="gquick"><button data-g="all">All</button><button data-g="none">None</button>' +
+    `<span class="gsep"></span><label>N <input id="gn" type="number" min="1" max="${ax.n}" value="${Math.min(10, ax.n)}"></label>` +
+    '<button data-g="first">First N</button><button data-g="last">Last N</button>' +
+    `<span class="gsep"></span><label>Range <input id="grange" placeholder="e.g. 0-9, 15, 38-" size="15"></label><button data-g="range">Apply</button></div>`;
+  h += '<div class="gstrip">' + ax.segs.map(sg => {
+    const cells = sg.blocks.map((b, j) => {
+      const i = sg.start + j, ok = avail[i];
+      return `<button class="gc${on.has(i) ? ' on' : ''}${ok ? '' : ' na'}" data-li="${i}" ${ok ? '' : 'disabled'} title="layer ${i}: ${esc(node(m, b).title)}${ok ? '' : ' (no such part here)'}" aria-pressed="${on.has(i)}" aria-label="layer ${i}"></button>`;
+    }).join('');
+    const nums = sg.blocks.map((_, j) => { const i = sg.start + j; const L = sg.blocks.length; return `<span>${j === 0 || j === L - 1 || (i % 5 === 0 && j > 1 && j < L - 2) ? i : ''}</span>`; }).join('');
+    const cols = `grid-template-columns:repeat(${sg.blocks.length},minmax(0,1fr))`;
+    return `<div class="gseg" style="flex:${sg.blocks.length}"><div class="glab">${esc(sg.title)} <span>${sg.start}–${sg.start + sg.blocks.length - 1}</span></div>` +
+      `<div class="gcells" style="${cols}">${cells}</div><div class="gnums" style="${cols}">${nums}</div></div>`;
+  }).join('') + '</div>';
+  h += `<p class="ghint">Click or drag across the cells.${nAvail < ax.n ? ` This part exists in ${nAvail} of ${ax.n} layers; the others are greyed out.` : ''}</p>`;
+  if (differ) h += `<div class="note">The same path is a different part in each block group: ${titles.map(([sg, t]) => `${esc(sg.title)}: ${esc(t.join(' / '))}`).join('; ')}.</div>`;
+  const ids = [...on].sort((a, b) => a - b).map(i => layerTarget(m, ax, i)).filter(Boolean);
+  const mods = ids.map(id => { const e = entry(dlg.model, id); return e.weight_slice || e.module || (e.op_inside + ' (op inside)'); });
+  h += `<div class="gsum"><div><b>${ids.length} layer${ids.length === 1 ? '' : 's'}</b>${ids.length ? ': ' + esc(rangeStr(on)) : ''}</div>` +
+    (mods.length ? `<code>${esc(mods.slice(0, 3).join('\n'))}${mods.length > 3 ? `\n… ${mods.length - 3} more` : ''}</code>` : '') + '</div>';
+  const others = st.groups.filter(g => g.model === dlg.model && g.gid !== dlg.gid);
+  if (others.length) {
+    h += `<h3>Other groups in ${esc(m.title)}</h3><div class="gothers">` + others.map(g => `<div class="grow"><span title="${esc(g.name)}">${esc(g.name)}</span>${groupStrip(g)}</div>`).join('') + '</div>';
+  }
+  h += `<div class="gfoot"><label>Name <input id="gname" value="${esc(dlg.name)}" maxlength="60"></label><span class="gsp"></span>` +
+    (dlg.gid ? '<button data-g="delete" class="gdel">Delete group</button>' : '') +
+    `<button data-g="close">Cancel</button><button class="primary" data-g="save" ${ids.length ? '' : 'disabled'}>${dlg.gid ? 'Save changes' : 'Add group to research targets'}</button></div>`;
+  const box = $('.gdlg .gbox');
+  const keep = document.activeElement && box.contains(document.activeElement) ? document.activeElement : null;
+  const keepSel = keep && (keep.id ? '#' + keep.id : keep.dataset.li ? `.gc[data-li="${keep.dataset.li}"]` : keep.dataset.g ? `[data-g="${keep.dataset.g}"]` : null);
+  const gnVal = $('#gn')?.value, rgVal = $('#grange')?.value;
+  box.innerHTML = h;
+  if (gnVal) $('#gn').value = gnVal;
+  if (rgVal) $('#grange').value = rgVal;
+  if (first) box.querySelector('.gc:not(.na)')?.focus();
+  else if (keepSel) box.querySelector(keepSel)?.focus();
+}
+function setLayers(set) { const m = MODELS[dlg.model]; dlg.on = new Set([...set].filter(i => layerTarget(m, dlg.ax, i))); renderGroup(); }
+function applyRange() {
+  const v = $('#grange').value, r = parseRange(v, dlg.ax.n);
+  if (!r) { toast(`Could not read "${v}". Use e.g. 0-9, 15, 38-`); return; }
+  setLayers(r);
+}
+function onGroupClick(e) {
+  if (e.target === e.currentTarget) { closeGroup(); return; }
+  const c = e.target.closest('.gc');
+  if (c && e.detail === 0) {   // keyboard (Space/Enter) on a cell; pointer clicks are handled in onGroupDown
+    const i = +c.dataset.li;
+    if (dlg.on.has(i)) dlg.on.delete(i); else dlg.on.add(i);
+    renderGroup();
+    return;
+  }
+  const b = e.target.closest('[data-g]');
+  if (!b) return;
+  const ax = dlg.ax, N = Math.max(1, Math.min(ax.n, +($('#gn').value || 1)));
+  const all = ax.layers.map((_, i) => i).filter(i => layerTarget(MODELS[dlg.model], ax, i));
+  const act = b.dataset.g;
+  if (act === 'close') closeGroup();
+  else if (act === 'all') setLayers(all);
+  else if (act === 'none') setLayers([]);
+  else if (act === 'first') setLayers(all.slice(0, N));
+  else if (act === 'last') setLayers(all.slice(-N));
+  else if (act === 'range') applyRange();
+  else if (act === 'delete') { st.groups = st.groups.filter(g => g.gid !== dlg.gid); closeGroup(); afterGroupsChange(); toast('Group deleted'); }
+  else if (act === 'save') {
+    const name = $('#gname').value.trim() || autoName();
+    const rec = { gid: dlg.gid || 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), model: dlg.model, base: dlg.base, name, layers: [...dlg.on].sort((a, c2) => a - c2) };
+    const i = st.groups.findIndex(g => g.gid === rec.gid);
+    if (i >= 0) st.groups[i] = rec; else st.groups.push(rec);
+    closeGroup(); afterGroupsChange(); toast(`Group "${name}": ${rec.layers.length} layers`);
+  }
+}
+let paint = null;
+function onGroupDown(e) {
+  const c = e.target.closest('.gc');
+  if (!c || c.disabled) return;
+  e.preventDefault();
+  c.focus();
+  const i = +c.dataset.li;
+  paint = { val: !dlg.on.has(i), seen: new Set() };
+  paintAt(i);
+  const move = ev => { const t = document.elementFromPoint?.(ev.clientX, ev.clientY)?.closest?.('.gc'); if (t && !t.disabled) paintAt(+t.dataset.li); };
+  const upH = () => { paint = null; removeEventListener('pointermove', move); removeEventListener('pointerup', upH); removeEventListener('pointercancel', upH); renderGroup(); };
+  addEventListener('pointermove', move);
+  addEventListener('pointerup', upH);
+  addEventListener('pointercancel', upH);
+}
+function paintAt(i) {
+  if (!paint || paint.seen.has(i)) return;
+  paint.seen.add(i);
+  if (paint.val) dlg.on.add(i); else dlg.on.delete(i);
+  const c = $(`.gdlg .gc[data-li="${i}"]`);
+  c?.classList.toggle('on', paint.val);
+  c?.setAttribute('aria-pressed', paint.val);
+}
+function groupStrip(g) {
+  const m = MODELS[g.model], ax = layerAxis(m, g.base);
+  if (!ax) return '';
+  const on = new Set(g.layers);
+  return `<span class="gmini" style="grid-template-columns:repeat(${ax.n},minmax(0,1fr))" role="img" aria-label="layers ${esc(rangeStr(g.layers))}">` +
+    ax.layers.map((_, i) => `<i class="${on.has(i) ? 'on' : ''}${ax.segs.some(sg => sg.start === i && i) ? ' cut' : ''}"></i>`).join('') + '</span>';
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -504,11 +712,14 @@ function renderCanvas(opts = {}) {
 
 function refreshMarks() {
   const m = M(), sel = P().sel;
+  const gs = st.groups.filter(g => g.model === st.model);
+  const grouped = gs.length ? new Set(gs.flatMap(groupTargets)) : null;
   for (const g of svg.querySelectorAll('.box')) {
     const id = g.dataset.id;
     g.classList.toggle('sel', id === sel);
     g.classList.toggle('onpath', id !== sel && isAnc(id, sel));
     g.classList.toggle('marked', isMarked(st.model, id));
+    g.classList.toggle('ingroup', !!grouped && grouped.has(id));
     const halo = g.querySelector('.halo');
     if (halo) halo.setAttribute('opacity', id === sel ? '1' : isAnc(id, sel) ? '0.7' : '0');
   }
@@ -699,7 +910,7 @@ function renderCtx() {
     const i = sibs.indexOf(a.id);
     h += `<div class="strip"><span class="lbl">${esc(a.title)} <span class="sub">of ${sibs.length}</span></span>` +
       `<button class="nav" data-sw="${esc(a.id)}" data-to="${esc(sibs[i - 1] || '')}" ${i ? '' : 'disabled'} aria-label="Previous">◂</button>` +
-      `<span class="ticks">${sibs.map((s, j) => `<button data-sw="${esc(a.id)}" data-to="${esc(s)}" class="${j === i ? 'on' : ''} ${st.research.some(r => r.model === st.model && isAnc(s, r.id)) ? 'mk' : ''}" title="${esc(node(m, s).title)}" aria-label="${esc(node(m, s).title)}"></button>`).join('')}</span>` +
+      `<span class="ticks">${sibs.map((s, j) => `<button data-sw="${esc(a.id)}" data-to="${esc(s)}" class="${j === i ? 'on' : ''} ${st.research.some(r => r.model === st.model && isAnc(s, r.id)) || st.groups.some(g => g.model === st.model && groupTargets(g).some(t => isAnc(s, t))) ? 'mk' : ''}" title="${esc(node(m, s).title)}" aria-label="${esc(node(m, s).title)}"></button>`).join('')}</span>` +
       `<button class="nav" data-sw="${esc(a.id)}" data-to="${esc(sibs[i + 1] || '')}" ${i < sibs.length - 1 ? '' : 'disabled'} aria-label="Next">▸</button>` +
       `<span class="sub">keys [ and ] keep the same part</span></div>`;
   }
@@ -772,7 +983,10 @@ function renderDetail() {
   h += '<div class="acts">' +
     `<button class="primary${marked ? ' on' : ''}" id="dmark">${marked ? '★ Research target (remove)' : '☆ Mark as research target'}</button>` +
     (nk.length && id !== P().view ? '<button id="dopen">Open</button>' : '') +
+    (layerAxis(m, id) ? '<button id="dgroup" title="Pick the same part in many layers (G)">Select across layers…</button>' : '') +
     (n.module ? '<button id="dcopy">Copy module path</button>' : '') + '</div>';
+  const memberOf = inGroups(st.model, id);
+  if (memberOf.length) h += `<p class="ingrp">In group${memberOf.length > 1 ? 's' : ''}: ${memberOf.map(g => `<button class="linkish" data-gedit="${esc(g.gid)}">${esc(g.name)}</button>`).join(', ')}</p>`;
   const where = ps.slice(0, -1).map((a, i) => {
     const par = ps[i - 1];
     const pos = par && par.kind === 'group' ? ` (${kids(m, par).indexOf(a.id) + 1} of ${kids(m, par).length})` : '';
@@ -810,6 +1024,8 @@ $('#detail').addEventListener('click', e => {
   const t = e.target, m = M(), id = P().sel;
   if (t.id === 'dmark') toggleMark(st.model, id);
   else if (t.id === 'dopen') activate(id);
+  else if (t.id === 'dgroup') openGroup(st.model, id);
+  else if (t.dataset.gedit) { const g = st.groups.find(x => x.gid === t.dataset.gedit); if (g) openGroup(g.model, g.base, g.gid); }
   else if (t.id === 'dcopy') { const n = node(m, id); copy(n.slice ? moduleStr(n).weight : n.module, 'Module path copied'); }
   else if (t.dataset.kid) reveal(st.model, t.dataset.kid);
 });
@@ -853,8 +1069,9 @@ $('#tree').addEventListener('click', e => {
 
 function renderResearch() {
   const list = st.research;
-  $('#rcount').textContent = list.length ? `(${list.length})` : '';
-  if (!list.length) {
+  const total = list.length + st.groups.length;
+  $('#rcount').textContent = total ? `(${total})` : '';
+  if (!total) {
     $('#rlist').innerHTML = '<li><span class="empty">None yet. Use the star on any box, the button in the details panel, or press B.</span></li>';
     return;
   }
@@ -865,9 +1082,18 @@ function renderResearch() {
       `<button class="x" data-rm="${esc(e.uid)}" aria-label="Remove ${esc(e.title)}">×</button>` +
       `<span class="rp">${esc(e.path)}</span>` +
       `<code>${esc(e.weight_slice || (e.module ? e.component + '.' + e.module : (e.op_inside ? e.component + '.' + e.op_inside + ' (op inside)' : '')))}</code></li>`;
+  }).join('') + st.groups.map(g => {
+    const m = MODELS[g.model], n = node(m, g.base), k = groupTargets(g).length;
+    return `<li class="grp"><button class="go" data-gedit="${esc(g.gid)}" title="Edit the layers of this group">▦ ${esc(g.name)}<span class="mtag">${esc(m.title)}</span></button>` +
+      `<button class="x" data-grm="${esc(g.gid)}" aria-label="Remove group ${esc(g.name)}">×</button>` +
+      `<span class="rp">${esc(n.title)} · ${k} layer${k === 1 ? '' : 's'}: ${esc(rangeStr(g.layers))}</span>${groupStrip(g)}</li>`;
   }).join('');
 }
 $('#rlist').addEventListener('click', e => {
+  const ge = e.target.closest('[data-gedit]');
+  if (ge) { const gr = st.groups.find(x => x.gid === ge.dataset.gedit); if (gr) { reveal(gr.model, gr.base); openGroup(gr.model, gr.base, gr.gid); } return; }
+  const gx = e.target.closest('[data-grm]');
+  if (gx) { st.groups = st.groups.filter(x => x.gid !== gx.dataset.grm); afterGroupsChange(); return; }
   const g = e.target.closest('.go');
   if (g) { reveal(g.dataset.model, g.dataset.id); return; }
   const x = e.target.closest('[data-rm]');
@@ -876,7 +1102,9 @@ $('#rlist').addEventListener('click', e => {
     if (i >= 0) { st.research.splice(i, 1); save(); refreshMarks(); renderResearch(); renderDetail(); renderTree(); renderCtx(); }
   }
 });
-function exportJSON() { return JSON.stringify(st.research.map(r => entry(r.model, r.id)), null, 2); }
+function exportJSON() {
+  return JSON.stringify({ targets: st.research.map(r => entry(r.model, r.id)), groups: st.groups.map(groupEntry) }, null, 2);
+}
 function exportPy() {
   const rows = st.research.map(r => entry(r.model, r.id));
   const py = v => v === null || v === undefined ? 'None' : JSON.stringify(v);
@@ -891,11 +1119,31 @@ function exportPy() {
       `         op_inside=${py(e.op_inside)}, original=${py(e.original)},` + (e.region ? ` region=dict(query_rows=${py(e.region.query_rows)}, key_cols=${py(e.region.key_cols)}),` : '') +
       `\n         title=${py(e.title)}, path=${py(e.path)}),\n`;
   }
-  s += ']\n\n' +
+  s += ']\n';
+  if (st.groups.length) {
+    s += '\n# GROUPS: the same part in several layers. layers index the blocks in order (layer_axis).\n' +
+      '# modules[i] belongs to layers[i]; if op_inside, each module contains the op (hook it and recompute).\n' +
+      'GROUPS = {\n';
+    for (const g of st.groups.map(groupEntry)) {
+      s += `    ${py(g.name)}: dict(model=${py(g.model)}, component=${py(g.component)}, part=${py(g.part)}, explorer_part=${py(g.explorer_part)},\n` +
+        `        layer_axis=${py(g.layer_axis)}, layers=${py(g.layers)}, op_inside=${g.op_inside ? 'True' : 'False'},\n` +
+        `        modules=${py(g.modules)},\n` +
+        (g.weight_slice ? `        weight_slice=${py(g.weight_slice)},\n` : '') +
+        (g.region ? `        region=dict(query_rows=${py(g.region.query_rows)}, key_cols=${py(g.region.key_cols)}),\n` : '') +
+        '    ),\n';
+    }
+    s += '}\n';
+  }
+  s += '\n' +
     'def resolve(pipe, t):\n' +
     '    """Return the nn.Module for a target (or the module that contains an op)."""\n' +
     '    mods = dict(getattr(pipe, t["component"]).named_modules())\n' +
     '    return mods[t["module"] or t["op_inside"]]\n';
+  if (st.groups.length) s += '\n\n' +
+    'def resolve_group(pipe, g):\n' +
+    '    """Return [(layer, nn.Module)] for a group."""\n' +
+    '    mods = dict(getattr(pipe, g["component"]).named_modules())\n' +
+    '    return [(l, mods[name]) for l, name in zip(g["layers"], g["modules"])]\n';
   return s;
 }
 let toastT = 0;
@@ -920,14 +1168,16 @@ function copy(text, msg) {
     navigator.clipboard.writeText(text).then(() => toast(msg), fallback);
   } catch (e) { fallback(); }
 }
-$('#cpjson').addEventListener('click', () => st.research.length ? copy(exportJSON(), `Copied ${st.research.length} targets as JSON`) : toast('No research targets yet'));
-$('#cppy').addEventListener('click', () => st.research.length ? copy(exportPy(), `Copied ${st.research.length} targets as Python`) : toast('No research targets yet'));
+const nTargets = () => st.research.length + st.groups.length;
+const copiedMsg = kind => `Copied ${st.research.length} targets${st.groups.length ? ` and ${st.groups.length} groups` : ''} as ${kind}`;
+$('#cpjson').addEventListener('click', () => nTargets() ? copy(exportJSON(), copiedMsg('JSON')) : toast('No research targets yet'));
+$('#cppy').addEventListener('click', () => nTargets() ? copy(exportPy(), copiedMsg('Python')) : toast('No research targets yet'));
 let clrT = 0;
 $('#clr').addEventListener('click', e => {
   const b = e.currentTarget;
-  if (!st.research.length) return;
+  if (!nTargets()) return;
   if (b.dataset.armed) {
-    st.research = []; save(); refreshMarks(); renderResearch(); renderDetail(); renderTree(); renderCtx();
+    st.research = []; st.groups = []; save(); refreshMarks(); renderResearch(); renderDetail(); renderTree(); renderCtx();
     b.textContent = 'Clear'; delete b.dataset.armed;
   } else {
     b.dataset.armed = '1'; b.textContent = 'Confirm clear';
@@ -1032,6 +1282,7 @@ $('#fit').addEventListener('click', () => { if (cur) { userZoomed = false; anima
 $('#up').addEventListener('click', up);
 $('#ov').addEventListener('click', () => { setMode(st.mode === 'overview' ? 'detail' : 'overview'); renderAll(); });
 document.addEventListener('keydown', e => {
+  if (dlg) { if (e.key === 'Escape') closeGroup(); return; }
   if (e.target.closest && e.target.closest('input, textarea')) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key;
@@ -1042,6 +1293,7 @@ document.addEventListener('keydown', e => {
   else if (k === '[') blockStep(-1);
   else if (k === 'Enter' && !(e.target.closest && e.target.closest('button,.box'))) { const m = M(), p = P(); if (kids(m, node(m, p.sel)).length && p.sel !== p.view) activate(p.sel); }
   else if (k === 'b' || k === 'B') toggleMark(st.model, P().sel);
+  else if (k === 'g' || k === 'G') { if (layerAxis(M(), P().sel)) openGroup(st.model, P().sel); }
   else if (k === 'o' || k === 'O') { setMode(st.mode === 'overview' ? 'detail' : 'overview'); renderAll(); }
   else if (k === 'f' || k === 'F') $('#fit').click();
   else if (k === 't' || k === 'T') toggleTree();
@@ -1070,9 +1322,9 @@ function start(d) {
   setMode('detail');
   if (innerWidth >= 1700) document.body.classList.add('treeopen');
   renderAll();
-  window.claude?.hot?.snapshot?.(() => ({ model: st.model, per: st.per, research: st.research }));
+  window.claude?.hot?.snapshot?.(() => ({ model: st.model, per: st.per, research: st.research, groups: st.groups }));
 }
 const hot = window.claude?.hot;
 if (hot && hot.ready) hot.ready(start); else start(hot?.data ?? {});
-window.__archx = { st, MODELS, node, kids, path, activate, goView, reveal, switchTo, switchModel, siblingStep, blockStep, toggleMark, exportJSON, exportPy, search, up, layoutOf, entry };
+window.__archx = { layerAxis, groupTargets, openGroup, closeGroup, parseRange, rangeStr, groupEntry, st, MODELS, node, kids, path, activate, goView, reveal, switchTo, switchModel, siblingStep, blockStep, toggleMark, exportJSON, exportPy, search, up, layoutOf, entry };
 }

@@ -12,6 +12,13 @@ The text band is drawn wider than its share of the sequence (FLUX 11.1%, SD3.5 7
 the view says so. Blocks whose query rows are thrown away (FLUX single block 37 and SD3.5 block 23, text queries)
 are drawn dashed and marked discarded.
 
+**Layer groups.** To take the same part in many layers (e.g. `to_k` in layers 0–9 and 38–56), select it and press
+*Select across layers…* (or `G`). Pick layers by clicking or dragging over the strip, with All / First N / Last N,
+or a range such as `0-9, 15, 38-`. FLUX layers are numbered over all DiT blocks in order: double blocks 0–18, then
+single blocks 19–56. Layers where the part does not exist (e.g. `add_k_proj` in single blocks, `attn2` in SD3.5
+blocks 13–23) cannot be picked. Saved groups appear in the research list and are exported as `GROUPS`
+(one module name per layer) with a `resolve_group(pipe, g)` helper.
+
 ## Files
 
 | file | role |
