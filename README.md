@@ -3,6 +3,8 @@
 Clickable, hierarchical map of both pipelines, from the whole model down to single Q/K/V projections
 and single attention heads. Components can be marked as research targets and exported as JSON or Python.
 
+https://hyukiggle.github.io/diffusion-arch-explorer/
+
 Open `index.html` in a browser (works from `file://`; no server needed).
 
 Every attention box shows a small query × key score matrix (text->text, text->image, image->text, image->image).
