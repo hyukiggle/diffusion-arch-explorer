@@ -1,0 +1,982 @@
+// Architecture explorer: generic viewer for hierarchical model data (data/<model>.js).
+// The viewer knows nothing model-specific: every node, layout and fact comes from the data files,
+// which build_data.py generates and checks against the local checkpoints.
+{
+'use strict';
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const CW = 246, CH = 106, BW = 186, BH = 66, PW = 156, PH = 34;
+const REDUCED = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+const STORE = 'archx.v1';
+const KIND = { model: 'model', encoder: 'encoder', dit: 'transformer', group: 'repeated blocks', block: 'block', attention: 'attention',
+  mlp: 'MLP', norm: 'norm', mod: 'modulation', linear: 'linear', qkv: 'projection', embed: 'embedding', op: 'operation', slice: 'weight slice' };
+const STATUS = { W: 'Checked in weights', C: 'Checked in code', I: 'Inferred' };
+const STATUS_LONG = {
+  W: 'Module path and shape read from the safetensors headers of the local checkpoint.',
+  C: 'Behaviour read in diffusers 0.43.0 / transformers 5.25.0 source; no weights involved.',
+  I: 'Not checked in code or weights for this build.' };
+
+// ------------------------------------------------------------------------------------------------
+// data access
+// ------------------------------------------------------------------------------------------------
+const MODELS = {};
+const ORDER = Object.keys(window.ARCH_MODELS || {}).sort((a, b) => (a < b ? -1 : 1));
+for (const k of ORDER) {
+  const m = window.ARCH_MODELS[k];
+  m.byId = new Map();
+  m.syn = new Map();
+  for (const n of m.nodes) { m.byId.set(n.id, n); n.kids = []; }
+  for (const n of m.nodes) {
+    if (n.parent) m.byId.get(n.parent).kids.push(n.id);
+    for (const f of ['desc', 'facts', 'note']) if (typeof n[f] === 'number') n[f] = m.texts[n[f]];
+  }
+  MODELS[k] = m;
+}
+
+function node(m, id) {
+  if (!id) return null;
+  const n = m.byId.get(id);
+  if (n) return n;
+  if (m.syn.has(id)) return m.syn.get(id);
+  const mm = /^(.*)\/h(\d+)$/.exec(id);
+  if (!mm) return null;
+  const p = m.byId.get(mm[1]);
+  const k = +mm[2];
+  if (!p || !p.heads || p.kids.length || k >= p.heads.n) return null;
+  const { d, axis } = p.heads;
+  const base = p.slice ? p.slice.range[0] : 0;
+  const r = [base + k * d, base + (k + 1) * d];
+  let orig = null;
+  if (p.orig) {
+    const o0 = (p.orig.rows || p.orig.cols || [0])[0];
+    orig = { key: p.orig.key, [axis ? 'cols' : 'rows']: [o0 + k * d, o0 + (k + 1) * d] };
+  }
+  const h = {
+    id, parent: p.id, title: `Head ${k}`, kind: p.kind, code: axis ? `[:, ${r[0]}:${r[1]}]` : `[${r[0]}:${r[1]}]`,
+    module: p.module, slice: { axis, range: r }, status: 'W', stream: p.stream, orig, synthetic: true, kids: [], headOf: p.id,
+    desc: axis
+      ? `Columns ${r[0]}–${r[1] - 1} of the weight: the part of this output projection that reads head ${k} (${d} dims). The bias is shared by all heads.`
+      : `Rows ${r[0]}–${r[1] - 1} of the weight and bias: the part of this projection that produces head ${k} (${d} dims).`,
+  };
+  m.syn.set(id, h);
+  return h;
+}
+function kids(m, n) {
+  if (!n) return [];
+  if (n.kids.length) return n.kids;
+  if (n.heads && !n.synthetic) return Array.from({ length: n.heads.n }, (_, k) => `${n.id}/h${k}`);
+  return [];
+}
+function path(m, id) {
+  const out = [];
+  for (let n = node(m, id); n; n = node(m, n.parent)) out.unshift(n);
+  return out;
+}
+const isAnc = (a, b) => b === a || b.startsWith(a + '/'); // a is b or an ancestor of b
+const keyOf = id => id.slice(id.lastIndexOf('/') + 1);
+const cssEsc = s => (window.CSS && CSS.escape ? CSS.escape(s) : String(s).replace(/["\\]/g, '\\$&'));
+function letter(m, n) {
+  const c = n.synthetic ? node(m, n.headOf).code : n.code;
+  const mm = /^(?:to_|add_)?([qkv])(?:_proj)?$/.exec(c || '');
+  return n.kind === 'qkv' && mm ? mm[1].toUpperCase() : null;
+}
+function fmtN(x) {
+  if (x >= 1e9) return (x / 1e9).toFixed(2) + 'B';
+  if (x >= 1e6) return (x / 1e6).toFixed(1) + 'M';
+  if (x >= 1e3) return (x / 1e3).toFixed(1) + 'K';
+  return String(x);
+}
+function sliceStr(sl) {
+  if (!sl) return '';
+  const [a, b] = sl.range;
+  return sl.axis ? `[:, ${a}:${b}]` : `[${a}:${b}]`;
+}
+function moduleStr(n) {
+  if (!n.module) return '';
+  const i = n.module.indexOf('.');
+  const comp = i < 0 ? n.module : n.module.slice(0, i);
+  const rest = i < 0 ? '' : n.module.slice(i + 1);
+  return { comp, rest, weight: n.slice ? `${n.module}.weight${sliceStr(n.slice)}` : '' };
+}
+function origStr(m, n) {
+  const o = n.orig;
+  if (!o) return '';
+  const pre = (m.origFile && m.origFile[1]) || '';
+  if (o.whole) return `${pre}${o.key}.*`;
+  if (o.tensor) return `${pre}${o.key}`;
+  const r = o.rows ? `[${o.rows[0]}:${o.rows[1]}]` : o.cols ? `[:, ${o.cols[0]}:${o.cols[1]}]` : '';
+  return `${pre}${o.key}.weight${r}` + (o.rows ? ` (+ .bias${r})` : '');
+}
+function crumbTitle(n) { return n.title; }
+
+// ------------------------------------------------------------------------------------------------
+// state
+// ------------------------------------------------------------------------------------------------
+const st = { model: ORDER[0], per: {}, research: [], mode: 'detail', expanded: {} };
+for (const k of ORDER) { st.per[k] = { view: MODELS[k].root, sel: MODELS[k].root }; st.expanded[k] = new Map(); }
+const M = () => MODELS[st.model];
+const P = () => st.per[st.model];
+
+function save() {
+  const data = { model: st.model, per: st.per, research: st.research };
+  try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (e) { /* storage may be unavailable */ }
+}
+function load(extra) {
+  let d = {};
+  try { d = JSON.parse(localStorage.getItem(STORE) || '{}') || {}; } catch (e) { d = {}; }
+  if (extra && typeof extra === 'object' && extra.per) d = extra;
+  if (d.per) for (const k of ORDER) {
+    const p = d.per[k];
+    if (p && node(MODELS[k], p.view) && node(MODELS[k], p.sel)) st.per[k] = { view: p.view, sel: p.sel };
+  }
+  if (Array.isArray(d.research)) st.research = d.research.filter(r => MODELS[r.model] && node(MODELS[r.model], r.id));
+  if (d.model && MODELS[d.model]) st.model = d.model;
+  const h = location.hash.slice(1);
+  if (MODELS[h]) st.model = h;
+}
+
+// ------------------------------------------------------------------------------------------------
+// research targets
+// ------------------------------------------------------------------------------------------------
+const uid = (model, id) => `${model}:${id}`;
+const isMarked = (model, id) => st.research.some(r => r.model === model && r.id === id);
+function entry(model, id) {
+  const m = MODELS[model], n = node(m, id), ms = moduleStr(n);
+  const parentMod = n.module ? null : path(m, id).reverse().find(x => x.module);
+  return {
+    uid: uid(model, id), model, modelTitle: m.title, id, title: n.title,
+    path: path(m, id).slice(1).map(crumbTitle).join(' > '),
+    component: n.module ? ms.comp : (parentMod ? moduleStr(parentMod).comp : null),
+    module: n.module ? ms.rest : null,
+    weight_slice: n.slice ? ms.weight : null,
+    op_inside: n.module ? null : (parentMod ? moduleStr(parentMod).rest : null),
+    original: origStr(m, n) || null,
+    shape: n.shape || null, kind: n.kind, status: n.status,
+  };
+}
+function toggleMark(model, id) {
+  const i = st.research.findIndex(r => r.model === model && r.id === id);
+  if (i >= 0) st.research.splice(i, 1);
+  else st.research.push({ model, id, added: Date.now() });
+  save();
+  refreshMarks();
+  renderResearch();
+  renderDetail();
+  renderTree();
+  renderCtx();
+}
+
+// ------------------------------------------------------------------------------------------------
+// layout
+// ------------------------------------------------------------------------------------------------
+function layoutOf(m, view) {
+  const ids = kids(m, view);
+  const L = view.layout && m.layouts[view.layout];
+  const items = new Map();
+  const edges = [];
+  const frames = [];
+  const put = (key, id, c, r, w = 1, h = 1) => {
+    const x = c * CW, y = r * CH;
+    items.set(key, { key, id, x, y, w: BW + (w - 1) * CW, h: BH + (h - 1) * CH, port: false });
+  };
+  if (L) {
+    let maxR = 0;
+    const loose = [];
+    for (const id of ids) {
+      const p = L.place[keyOf(id)];
+      if (p) { put(keyOf(id), id, p[0], p[1], p[2], p[3]); maxR = Math.max(maxR, p[1] + (p[3] || 1) - 1); } else loose.push(id);
+    }
+    loose.forEach((id, i) => put(keyOf(id), id, i % 6, maxR + 1.3 + Math.floor(i / 6)));
+    for (const [k, p] of Object.entries(L.ports || {})) {
+      items.set('@' + k, { key: '@' + k, port: true, label: p[0], x: p[1] * CW + (BW - PW) / 2, y: p[2] * CH + (BH - PH) / 2, w: PW, h: PH });
+    }
+    for (const e of L.edges || []) if (items.has(e[0]) && items.has(e[1])) edges.push({ a: e[0], b: e[1], label: e[2] || '', style: e[3] || 'main' });
+    for (const f of L.frames || []) {
+      frames.push({ label: f[0], x: f[1] * CW - 18, y: f[2] * CH - 30, x2: f[3] * CW + BW + 18, y2: f[4] * CH + BH + 14 });
+    }
+  } else {
+    const n = ids.length;
+    const cols = view.heads ? (n > 32 ? 8 : n > 12 ? 6 : Math.min(n, 4)) : Math.min(n, n <= 4 ? 4 : 5);
+    const chain = view.layout === 'chain';
+    ids.forEach((id, i) => {
+      let r = Math.floor(i / cols), c = i % cols;
+      if (chain && r % 2) c = cols - 1 - c;
+      put(keyOf(id), id, c, r);
+      if (chain && i) edges.push({ a: keyOf(ids[i - 1]), b: keyOf(id), label: '', style: 'main' });
+    });
+  }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const it of items.values()) { x0 = Math.min(x0, it.x); y0 = Math.min(y0, it.y); x1 = Math.max(x1, it.x + it.w); y1 = Math.max(y1, it.y + it.h); }
+  for (const f of frames) { x0 = Math.min(x0, f.x); y0 = Math.min(y0, f.y); x1 = Math.max(x1, f.x2); y1 = Math.max(y1, f.y2); }
+  if (!items.size) { x0 = 0; y0 = 0; x1 = BW; y1 = BH; }
+  return { items, edges, frames, bounds: { x: x0 - 40, y: y0 - 40, w: x1 - x0 + 80, h: y1 - y0 + 90 } };
+}
+
+function routeEdges(lay) {
+  // choose sides, then spread anchors that share a side
+  const sides = new Map();
+  const push = (key, side, e, end, other) => {
+    const k = key + '|' + side;
+    if (!sides.has(k)) sides.set(k, []);
+    sides.get(k).push({ e, end, other });
+  };
+  for (const e of lay.edges) {
+    const A = lay.items.get(e.a), B = lay.items.get(e.b);
+    let sa, sb;
+    const sameRow = Math.abs((A.y + A.h / 2) - (B.y + B.h / 2)) < 12;
+    if (e.style === 'loop') { sa = 'b'; sb = 'b'; }
+    else if (B.x >= A.x + A.w - 6) { sa = 'r'; sb = 'l'; }
+    else if (B.x + B.w <= A.x + 6) { if (sameRow) { sa = 'l'; sb = 'r'; } else { sa = 'b'; sb = 't'; } }
+    else if (B.y > A.y) { sa = 'b'; sb = 't'; } else { sa = 't'; sb = 'b'; }
+    e.sa = sa; e.sb = sb;
+    push(e.a, sa, e, 'a', B);
+    push(e.b, sb, e, 'b', A);
+  }
+  for (const [k, list] of sides) {
+    const [key, side] = k.split('|');
+    const it = lay.items.get(key);
+    const vert = side === 'l' || side === 'r';
+    list.sort((p, q) => vert ? (p.other.y + p.other.h / 2) - (q.other.y + q.other.h / 2) : (p.other.x + p.other.w / 2) - (q.other.x + q.other.w / 2));
+    const span = (vert ? it.h : it.w) * 0.6;
+    const step = list.length > 1 ? Math.min(14, span / (list.length - 1)) : 0;
+    list.forEach((p, i) => {
+      const off = (i - (list.length - 1) / 2) * step;
+      const pt = side === 'r' ? [it.x + it.w, it.y + it.h / 2 + off] : side === 'l' ? [it.x, it.y + it.h / 2 + off]
+        : side === 'b' ? [it.x + it.w / 2 + off, it.y + it.h] : [it.x + it.w / 2 + off, it.y];
+      p.e[p.end === 'a' ? 'pa' : 'pb'] = pt;
+    });
+  }
+  for (const e of lay.edges) {
+    const [ax, ay] = e.pa, [bx, by] = e.pb;
+    const dx = Math.max(36, Math.abs(bx - ax) / 2), dy = Math.max(30, Math.abs(by - ay) / 2);
+    const c1 = e.sa === 'r' ? [ax + dx, ay] : e.sa === 'l' ? [ax - dx, ay] : e.sa === 'b' ? [ax, ay + (e.sb === 'b' ? 70 : dy)] : [ax, ay - dy];
+    const c2 = e.sb === 'l' ? [bx - dx, by] : e.sb === 'r' ? [bx + dx, by] : e.sb === 't' ? [bx, by - dy] : [bx, by + 70];
+    e.d = `M${ax},${ay} C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${bx},${by}`;
+    const t = 0.5, u = 1 - t;
+    e.mx = u * u * u * ax + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * bx;
+    e.my = u * u * u * ay + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * by;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// canvas rendering
+// ------------------------------------------------------------------------------------------------
+const svg = $('#svg');
+let cur = null;           // { viewId, lay }
+let vb = { x: 0, y: 0, w: 1000, h: 600 };
+let userZoomed = false;
+let anim = 0;
+
+function fitBox(b) {
+  const r = svg.getBoundingClientRect();
+  const W = r.width || 800, H = r.height || 500;
+  const s = Math.max(b.w / W, b.h / H);
+  const w = W * s, h = H * s;
+  return { x: b.x - (w - b.w) / 2, y: b.y - (h - b.h) / 2, w, h };
+}
+// initial view: fit everything if that stays readable, else zoom to a readable scale around the selection
+function readableBox(lay) {
+  const full = fitBox(lay.bounds);
+  const r = svg.getBoundingClientRect();
+  const W = r.width || 800, H = r.height || 500;
+  const atRoot = cur && cur.viewId === M().root;
+  const minS = W < 520 ? 0.62 : atRoot ? 0.6 : 0.8;
+  if (W / full.w >= minS) return full;
+  const w = W / minS, h = H / minS, b = lay.bounds;
+  const sel = P().sel;
+  const it = [...lay.items.values()].find(i => !i.port && i.id && isAnc(i.id, sel));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const cx = it ? it.x + it.w / 2 : b.x + w / 2;
+  const cy = it ? it.y + it.h / 2 : b.y + b.h / 2;
+  return { x: b.w > w ? clamp(cx - w / 2, b.x, b.x + b.w - w) : b.x + b.w / 2 - w / 2,
+           y: b.h > h ? clamp(cy - h / 2, b.y, b.y + b.h - h) : b.y + b.h / 2 - h / 2, w, h };
+}
+function applyVB() { svg.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.w} ${vb.h}`); }
+function animateVB(to, ms, done) {
+  cancelAnimationFrame(anim);
+  if (REDUCED || !ms) { vb = { ...to }; applyVB(); done && done(); return; }
+  const from = { ...vb }, t0 = performance.now();
+  const step = now => {
+    const t = Math.min(1, (now - t0) / ms), e = t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2;
+    vb = { x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e, w: from.w + (to.w - from.w) * e, h: from.h + (to.h - from.h) * e };
+    applyVB();
+    if (t < 1) anim = requestAnimationFrame(step); else if (done) done();
+  };
+  anim = requestAnimationFrame(step);
+}
+function trunc(s, px, cw) {
+  const n = Math.max(3, Math.floor(px / cw));
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+function boxMeta(m, n) {
+  const bits = [];
+  if (n.kind === 'group' && n.rep) bits.push(`×${n.rep}`);
+  bits.push(KIND[n.kind] || n.kind);
+  if (n.shape && n.shape.length === 2 && !n.slice) bits.push(`${n.shape[1]}→${n.shape[0]}`);
+  else if (n.slice) bits.push(`${n.slice.range[1] - n.slice.range[0]} ${n.slice.axis ? 'cols' : 'rows'}`);
+  if (n.params && n.kind !== 'linear' && n.kind !== 'qkv' && !n.slice) bits.push(fmtN(n.params));
+  if (n.stream && n.stream !== 'cond') bits.push(n.stream);
+  return bits.join(' · ');
+}
+const STAR = 'M0,-6.5 L1.9,-2.1 6.5,-2 2.9,1.1 4,5.8 0,3.2 -4,5.8 -2.9,1.1 -6.5,-2 -1.9,-2.1Z';
+
+function drawDiagram(m, view, lay) {
+  const parts = [];
+  for (const f of lay.frames) {
+    parts.push(`<g class="frame"><rect x="${f.x}" y="${f.y}" width="${f.x2 - f.x}" height="${f.y2 - f.y}" rx="10"/>` +
+      `<text x="${f.x + 12}" y="${f.y + 19}">${esc(f.label)}</text></g>`);
+  }
+  for (const e of lay.edges) {
+    const A = lay.items.get(e.a), B = lay.items.get(e.b);
+    parts.push(`<g class="edge ${e.style}" data-a="${esc(A.id || '')}" data-b="${esc(B.id || '')}"><path d="${e.d}" marker-end="url(#ah-${e.style})"/>` +
+      (e.label ? `<text x="${e.mx}" y="${e.my - 5}" text-anchor="middle">${esc(e.label)}</text>` : '') + '</g>');
+  }
+  for (const it of lay.items.values()) {
+    if (it.port) {
+      parts.push(`<g class="port"><rect x="${it.x}" y="${it.y}" width="${it.w}" height="${it.h}" rx="17"/>` +
+        `<text x="${it.x + it.w / 2}" y="${it.y + it.h / 2 + 4}" text-anchor="middle">${esc(trunc(it.label, it.w - 14, 6.4))}</text></g>`);
+      continue;
+    }
+    const n = node(m, it.id);
+    const L = letter(m, n);
+    const nk = kids(m, n).length;
+    const cls = ['box', 'k-' + n.kind];
+    if (n.kind === 'block' && n.layout) cls.push('v-' + n.layout);
+    const tx = it.x + 12 + (L ? 30 : 0);
+    const avail = it.w - (tx - it.x) - 26;
+    let s = `<g class="${cls.join(' ')}" data-id="${esc(n.id)}" tabindex="0" role="button" aria-label="${esc(n.title + (nk ? ', open' : ''))}">`;
+    s += `<title>${esc(n.title)} — ${esc(n.code)}</title>`;
+    if (n.kind === 'group') {
+      s += `<rect class="stack" x="${it.x + 8}" y="${it.y - 8}" width="${it.w}" height="${it.h}" rx="8"/>`;
+      s += `<rect class="stack" x="${it.x + 4}" y="${it.y - 4}" width="${it.w}" height="${it.h}" rx="8"/>`;
+    }
+    s += `<rect class="halo" x="${it.x - 3}" y="${it.y - 3}" width="${it.w + 6}" height="${it.h + 6}" rx="10" opacity="0"/>`;
+    s += `<rect class="b" x="${it.x}" y="${it.y}" width="${it.w}" height="${it.h}" rx="${n.kind === 'op' ? 18 : 8}"/>`;
+    if (L) s += `<g class="letter"><circle cx="${it.x + 22}" cy="${it.y + it.h / 2}" r="13" fill="var(--${L.toLowerCase()})"/>` +
+      `<text x="${it.x + 22}" y="${it.y + it.h / 2 + 4.5}" text-anchor="middle">${L}</text></g>`;
+    const tall = it.h > BH + 10;
+    const ty = tall ? it.y + 27 : it.y + 23;
+    const bt = (n.stream === 'image' || n.stream === 'text') ? n.title.replace(/ \((image|text)\)$/, '') : n.title;
+    s += `<text class="t" x="${tx}" y="${ty}">${esc(trunc(bt, avail, 8.2))}</text>`;
+    s += `<text class="c" x="${tx}" y="${ty + 18}">${esc(trunc(n.code, avail + 16, 7.4))}</text>`;
+    s += `<text class="m" x="${tx}" y="${ty + 35}">${esc(trunc(boxMeta(m, n), it.w - (tx - it.x) - (nk ? 44 : 12), 6.6))}</text>`;
+    if (tall && n.desc) {
+      const words = n.desc.split(' '), lines = [];
+      let line = '';
+      for (const w of words) { if ((line + ' ' + w).length * 6.6 > it.w - 24) { lines.push(line); line = w; } else line = line ? line + ' ' + w : w; }
+      if (line) lines.push(line);
+      const room = Math.floor((it.h - 80) / 16);
+      lines.slice(0, room).forEach((l, i) => { s += `<text class="m" x="${it.x + 12}" y="${ty + 58 + i * 16}">${esc(i === room - 1 && lines.length > room ? l + ' …' : l)}</text>`; });
+    }
+    if (nk) s += `<text class="o" x="${it.x + it.w - 10}" y="${it.y + it.h - 8}" text-anchor="end">${nk} ›</text>`;
+    s += `<g class="star" data-star="1" transform="translate(${it.x + it.w - 15},${it.y + 15})"><rect x="-13" y="-13" width="26" height="26"/><path d="${STAR}"/></g>`;
+    s += '</g>';
+    parts.push(s);
+  }
+  const marker = (id, color) => `<marker id="ah-${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9z" fill="${color}"/></marker>`;
+  return `<defs>${marker('main', 'var(--mute)')}${marker('cond', 'var(--acc)')}${marker('res', 'var(--mute)')}${marker('loop', 'var(--acc)')}</defs><g class="layer">${parts.join('')}</g>`;
+}
+
+function renderCanvas(opts = {}) {
+  const m = M();
+  const viewId = st.mode === 'overview' ? m.root : P().view;
+  const view = node(m, viewId);
+  const lay = layoutOf(m, view);
+  routeEdges(lay);
+  cur = { viewId, lay };
+  svg.innerHTML = drawDiagram(m, view, lay);
+  refreshMarks();
+  const target = readableBox(lay);
+  userZoomed = false;
+  const layer = svg.querySelector('.layer');
+  if (opts.enter === 'zoom' && !REDUCED) {
+    const c = { x: target.x + target.w / 2, y: target.y + target.h / 2 };
+    vb = { x: c.x - target.w * 0.9, y: c.y - target.h * 0.9, w: target.w * 1.8, h: target.h * 1.8 };
+    applyVB();
+    layer.classList.add('enter');
+    requestAnimationFrame(() => layer.classList.remove('enter'));
+    animateVB(target, 300);
+  } else if (opts.from && lay.items.has(keyOf(opts.from)) && !REDUCED) {
+    const it = lay.items.get(keyOf(opts.from));
+    vb = fitBox({ x: it.x - 20, y: it.y - 20, w: it.w + 40, h: it.h + 40 });
+    applyVB();
+    animateVB(target, 340);
+    const g = svg.querySelector(`.box[data-id="${cssEsc(opts.from)}"]`);
+    if (g) g.classList.add('came');
+  } else {
+    vb = target;
+    applyVB();
+  }
+  renderMini();
+}
+
+function refreshMarks() {
+  const m = M(), sel = P().sel;
+  for (const g of svg.querySelectorAll('.box')) {
+    const id = g.dataset.id;
+    g.classList.toggle('sel', id === sel);
+    g.classList.toggle('onpath', id !== sel && isAnc(id, sel));
+    g.classList.toggle('marked', isMarked(st.model, id));
+    const halo = g.querySelector('.halo');
+    if (halo) halo.setAttribute('opacity', id === sel ? '1' : isAnc(id, sel) ? '0.7' : '0');
+  }
+  for (const e of svg.querySelectorAll('.edge')) {
+    e.classList.toggle('hot', !!sel && (e.dataset.a === sel || e.dataset.b === sel));
+  }
+  svg.querySelector('.callout')?.remove();
+  if (!cur) return;
+  // callout for the box that contains a deeper selection
+  const holder = [...cur.lay.items.values()].find(it => !it.port && it.id !== sel && isAnc(it.id, sel));
+  if (holder) {
+    const rest = path(m, sel).filter(n => n.id.length > holder.id.length).map(n => n.title).join(' › ');
+    const txt = trunc('Selected inside: ' + rest, 640, 6.9);
+    const w = Math.min(660, txt.length * 6.9 + 20);
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    g.setAttribute('class', 'callout');
+    g.innerHTML = `<rect x="${holder.x}" y="${holder.y + holder.h + 8}" width="${w}" height="26" rx="6"/><text x="${holder.x + 10}" y="${holder.y + holder.h + 25}">${esc(txt)}</text>`;
+    svg.querySelector('.layer')?.appendChild(g);
+  }
+}
+
+// minimap: the root diagram with the top-level component that holds the view highlighted
+const mini = $('#mini'), minicap = $('#minicap');
+function renderMini() {
+  const m = M(), view = cur.viewId;
+  const mb = document.querySelector('.minibox');
+  if (view === m.root || st.mode === 'overview') { mb.style.visibility = 'hidden'; return; }
+  mb.style.visibility = '';
+  const lay = layoutOf(m, node(m, m.root));
+  const b = lay.bounds;
+  const top = path(m, view)[1];
+  let s = '';
+  for (const it of lay.items.values()) {
+    if (it.port) continue;
+    const on = top && it.id === top.id;
+    s += `<g data-id="${esc(it.id)}"><rect class="mb${on ? ' on' : ''}" x="${it.x}" y="${it.y}" width="${it.w}" height="${it.h}" rx="10"><title>${esc(node(m, it.id).title)}</title></rect></g>`;
+  }
+  mini.setAttribute('viewBox', `${b.x} ${b.y} ${b.w} ${b.h}`);
+  mini.innerHTML = s;
+  mini.style.display = '';
+  minicap.hidden = false;
+  minicap.textContent = `Inside: ${top ? top.title : ''}`;
+}
+mini.addEventListener('click', e => {
+  const g = e.target.closest('[data-id]');
+  if (g) goView(g.dataset.id);
+});
+
+// ------------------------------------------------------------------------------------------------
+// navigation
+// ------------------------------------------------------------------------------------------------
+function setMode(mode) {
+  st.mode = mode;
+  $('#ov').setAttribute('aria-pressed', mode === 'overview' ? 'true' : 'false');
+  $('#ov').textContent = mode === 'overview' ? 'Back to detail' : 'Overview';
+}
+// click on a component: select it; if it has parts, open it
+function activate(id) {
+  const m = M(), n = node(m, id);
+  if (!n) return;
+  const wasOverview = st.mode === 'overview';
+  P().sel = id;
+  if (kids(m, n).length && id !== cur.viewId) {
+    const g = svg.querySelector(`.box[data-id="${cssEsc(id)}"]`);
+    const it = cur.lay.items.get(keyOf(id));
+    if (g) g.classList.add('pulse');
+    refreshMarks();
+    renderDetail();
+    const go = () => { setMode('detail'); P().view = id; save(); renderAll({ enter: 'zoom' }); };
+    if (it && !REDUCED && !wasOverview) animateVB(fitBox({ x: it.x - 16, y: it.y - 16, w: it.w + 32, h: it.h + 32 }), 300, go);
+    else go();
+    return;
+  }
+  if (wasOverview) { setMode('detail'); P().view = n.parent || m.root; save(); renderAll(); return; }
+  save();
+  refreshMarks();
+  renderDetail();
+  renderCrumbs();
+  renderTree();
+  renderCtx();
+  renderResearch();
+}
+// show a container (keeps the selection)
+function goView(id) {
+  const m = M();
+  let n = node(m, id);
+  if (!n) return;
+  if (!kids(m, n).length) n = node(m, n.parent);
+  const from = cur && st.mode === 'detail' && isAnc(n.id, cur.viewId) && n.id !== cur.viewId
+    ? path(m, cur.viewId).find(x => x.parent === n.id)?.id : null;
+  setMode('detail');
+  P().view = n.id;
+  if (!isAnc(n.id, P().sel)) P().sel = n.id;
+  save();
+  renderAll(from ? { from } : {});
+}
+function up() {
+  const m = M();
+  if (st.mode === 'overview') { setMode('detail'); renderAll(); return; }
+  const v = node(m, P().view);
+  if (v.parent) goView(v.parent);
+}
+// select from the tree, search or research list: show it in its parent (or open it if it has parts)
+function reveal(model, id) {
+  if (model !== st.model) switchModel(model, false);
+  const m = M(), n = node(m, id);
+  if (!n) return;
+  setMode('detail');
+  P().sel = id;
+  // open real containers; show leaves, and projections whose only parts are heads, inside their parent
+  P().view = n.kids.length ? id : (n.parent || m.root);
+  save();
+  renderAll();
+}
+// replace ancestor `from` with its sibling `to`, keeping the relative path of view and selection
+function switchTo(from, to) {
+  const m = M(), p = P();
+  const map = id => {
+    if (!isAnc(from, id)) return null;
+    let cand = to + id.slice(from.length);
+    while (cand.length > to.length && !node(m, cand)) cand = cand.slice(0, cand.lastIndexOf('/'));
+    return cand;
+  };
+  const ns = map(p.sel), nv = map(p.view);
+  if (ns) p.sel = ns;
+  if (nv) {
+    let v = node(m, nv);
+    if (!kids(m, v).length) v = node(m, v.parent);
+    p.view = v.id;
+  }
+  if (!ns && !nv) p.sel = to;
+  setMode('detail');
+  save();
+  renderAll();
+}
+function siblingStep(dir) {
+  const m = M(), p = P();
+  const target = p.sel === p.view ? p.view : p.sel;
+  const n = node(m, target);
+  if (!n || !n.parent) return;
+  const sibs = kids(m, node(m, n.parent));
+  const i = sibs.indexOf(n.id);
+  const j = i + dir;
+  if (j < 0 || j >= sibs.length) return;
+  if (p.sel === p.view) switchTo(n.id, sibs[j]);
+  else { p.sel = sibs[j]; save(); refreshMarks(); renderDetail(); renderCrumbs(); renderTree(); renderCtx(); renderResearch(); }
+}
+function repeatedAncestor() {
+  const m = M();
+  return path(m, P().sel).slice().reverse().find(n => { const par = node(m, n.parent); return par && par.kind === 'group' && kids(m, par).length > 1; });
+}
+function blockStep(dir) {
+  const m = M(), a = repeatedAncestor();
+  if (!a) return;
+  const sibs = kids(m, node(m, a.parent));
+  const j = sibs.indexOf(a.id) + dir;
+  if (j >= 0 && j < sibs.length) switchTo(a.id, sibs[j]);
+}
+function switchModel(k, render = true) {
+  if (!MODELS[k] || k === st.model) return;
+  st.model = k;
+  setMode('detail');
+  try { history.replaceState(null, '', '#' + k); } catch (e) { /* sandboxed */ }
+  save();
+  if (render) renderAll();
+}
+
+// ------------------------------------------------------------------------------------------------
+// panels
+// ------------------------------------------------------------------------------------------------
+function renderModels() {
+  $('#models').innerHTML = ORDER.map(k => `<button role="tab" data-m="${esc(k)}" aria-selected="${k === st.model}">${esc(MODELS[k].title)}</button>`).join('');
+}
+$('#models').addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) switchModel(b.dataset.m); });
+
+function renderCtx() {
+  const m = M(), p = P();
+  const view = node(m, st.mode === 'overview' ? m.root : p.view);
+  const nk = kids(m, view).length;
+  let h = `<h1>${esc(st.mode === 'overview' ? m.title + ': whole model' : view.title)}</h1>`;
+  h += `<div class="sub">${st.mode === 'overview' ? 'Overview. The dashed outline marks the top-level component that holds your selection.' :
+    `<code>${esc(view.code)}</code> · ${nk} parts · ${esc(KIND[view.kind] || view.kind)}${view.params ? ' · ' + fmtN(view.params) + ' parameters' : ''}`}</div>`;
+  for (const a of path(m, p.sel)) {
+    const par = node(m, a.parent);
+    if (!par || par.kind !== 'group') continue;
+    const sibs = kids(m, par);
+    if (sibs.length < 2) continue;
+    const i = sibs.indexOf(a.id);
+    h += `<div class="strip"><span class="lbl">${esc(a.title)} <span class="sub">of ${sibs.length}</span></span>` +
+      `<button class="nav" data-sw="${esc(a.id)}" data-to="${esc(sibs[i - 1] || '')}" ${i ? '' : 'disabled'} aria-label="Previous">◂</button>` +
+      `<span class="ticks">${sibs.map((s, j) => `<button data-sw="${esc(a.id)}" data-to="${esc(s)}" class="${j === i ? 'on' : ''} ${st.research.some(r => r.model === st.model && isAnc(s, r.id)) ? 'mk' : ''}" title="${esc(node(m, s).title)}" aria-label="${esc(node(m, s).title)}"></button>`).join('')}</span>` +
+      `<button class="nav" data-sw="${esc(a.id)}" data-to="${esc(sibs[i + 1] || '')}" ${i < sibs.length - 1 ? '' : 'disabled'} aria-label="Next">▸</button>` +
+      `<span class="sub">keys [ and ] keep the same part</span></div>`;
+  }
+  $('#ctxText').innerHTML = h;
+}
+$('#ctx').addEventListener('click', e => { const b = e.target.closest('[data-sw]'); if (b && b.dataset.to) switchTo(b.dataset.sw, b.dataset.to); });
+
+function renderCrumbs() {
+  const m = M(), p = P();
+  const ps = path(m, p.sel);
+  let h = `<button class="treebtn" id="treebtn" aria-pressed="${document.body.classList.contains('treeopen')}" title="Show or hide the model tree (T)">Tree</button>`;
+  ps.forEach((n, i) => {
+    if (i) h += '<span class="sep">›</span>';
+    const cls = ['c'];
+    if (n.id === p.view && st.mode === 'detail') cls.push('view');
+    if (n.id === p.sel) cls.push('sel');
+    h += `<button class="${cls.join(' ')}" data-go="${esc(n.id)}">${esc(n.title)}</button>`;
+    const par = node(m, n.parent);
+    if (par && kids(m, par).length > 1) h += `<button class="sib" data-sibs="${esc(n.id)}" aria-label="Switch ${esc(n.title)} to a sibling">▾</button>`;
+  });
+  const el = $('#crumbs');
+  el.innerHTML = h;
+  el.scrollLeft = el.scrollWidth;
+}
+function toggleTree(force) {
+  const on = document.body.classList.toggle('treeopen', force);
+  $('#treebtn')?.setAttribute('aria-pressed', String(on));
+  if (on) renderTree();
+}
+let pop = null;
+function closePop() { pop?.remove(); pop = null; }
+$('#crumbs').addEventListener('click', e => {
+  const t = e.target;
+  if (t.id === 'treebtn') { toggleTree(); return; }
+  const g = t.closest('[data-go]');
+  if (g) {
+    const m = M(), n = node(m, g.dataset.go);
+    if (kids(m, n).length) goView(n.id); else reveal(st.model, n.id);
+    return;
+  }
+  const s = t.closest('[data-sibs]');
+  if (s) {
+    closePop();
+    const m = M(), id = s.dataset.sibs, sibs = kids(m, node(m, node(m, id).parent));
+    pop = document.createElement('div');
+    pop.className = 'pop';
+    pop.innerHTML = sibs.map(x => `<button data-to="${esc(x)}" class="${x === id ? 'on' : ''}">${esc(node(m, x).title)} <span class="mono" style="color:var(--mute)">${esc(node(m, x).code)}</span></button>`).join('');
+    document.body.appendChild(pop);
+    const r = s.getBoundingClientRect();
+    pop.style.left = Math.min(r.left, innerWidth - 260) + 'px';
+    pop.style.top = r.bottom + 4 + 'px';
+    pop.addEventListener('click', ev => { const b = ev.target.closest('[data-to]'); if (b) { closePop(); if (b.dataset.to !== id) switchTo(id, b.dataset.to); } });
+    pop.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+    e.stopPropagation();
+  }
+});
+document.addEventListener('click', e => { if (pop && !pop.contains(e.target)) closePop(); });
+
+function renderDetail() {
+  const m = M(), id = P().sel, n = node(m, id);
+  if (!n) return;
+  const ps = path(m, id);
+  const nk = kids(m, n);
+  const marked = isMarked(st.model, id);
+  const ms = moduleStr(n);
+  let h = `<div class="chips"><span class="chip">${esc(KIND[n.kind] || n.kind)}</span>` +
+    `<span class="chip ${esc(n.status)}" title="${esc(STATUS_LONG[n.status] || '')}">${esc(STATUS[n.status] || n.status)}</span>` +
+    (n.stream ? `<span class="chip">${esc(n.stream === 'cond' ? 'conditioning' : n.stream + ' stream')}</span>` : '') + '</div>';
+  h += `<h2>${esc(n.title)}</h2><div class="code">${esc(n.code)}</div>`;
+  h += '<div class="acts">' +
+    `<button class="primary${marked ? ' on' : ''}" id="dmark">${marked ? '★ Research target (remove)' : '☆ Mark as research target'}</button>` +
+    (nk.length && id !== P().view ? '<button id="dopen">Open</button>' : '') +
+    (n.module ? '<button id="dcopy">Copy module path</button>' : '') + '</div>';
+  const where = ps.slice(0, -1).map((a, i) => {
+    const par = ps[i - 1];
+    const pos = par && par.kind === 'group' ? ` (${kids(m, par).indexOf(a.id) + 1} of ${kids(m, par).length})` : '';
+    return `<b>${esc(a.title)}</b>${esc(pos)}`;
+  });
+  if (where.length) h += `<p class="where">In ${where.join(' › ')}</p>`;
+  if (n.desc) h += `<p class="desc">${esc(n.desc)}</p>`;
+  if (n.note) h += `<div class="note">${esc(n.note)}</div>`;
+  if (n.headOf) {
+    const p = node(m, n.headOf);
+    if (p.note) h += `<div class="note">${esc(p.note)}</div>`;
+  }
+  const rows = [];
+  if (n.module) rows.push(['Module (diffusers)', `<code>pipe.${esc(ms.comp)}</code>${ms.rest ? ` → <code>${esc(ms.rest)}</code>` : ''}`]);
+  if (n.slice) rows.push(['Weight slice', `<code>${esc(ms.weight)}</code>`]);
+  if (n.shape) rows.push(['Weight shape', `<code>[${n.shape.map(x => x.toLocaleString('en-US')).join(', ')}]</code>`]);
+  if (n.orig) rows.push(['Original checkpoint', `<code>${esc(origStr(m, n))}</code><br><span style="color:var(--mute)">${esc(m.origFile ? m.origFile[0] : '')}</span>`]);
+  if (n.params) rows.push(['Parameters', `${n.params.toLocaleString('en-US')} (${fmtN(n.params)})`]);
+  if (n.io) rows.push(['Tensor shapes', `${esc(n.io)}<br><span style="color:var(--mute)">at ${esc(m.shapesAt)}</span>`]);
+  if (n.heads && !n.synthetic) rows.push(['Heads', `${n.heads.n} × ${n.heads.d}, along ${n.heads.axis ? 'input columns' : 'output rows'}`]);
+  for (const [k, v] of n.facts || []) rows.push([esc(k), esc(v)]);
+  rows.push(['Research id', `<code>${esc(uid(st.model, id))}</code>`]);
+  h += `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
+  if (id === m.root) {
+    h += '<h3>How each fact was checked</h3><dl>' + Object.keys(STATUS).map(k => `<dt><span class="chip ${k}">${esc(STATUS[k])}</span></dt><dd>${esc(STATUS_LONG[k])}</dd>`).join('') + '</dl>';
+    h += '<h3>Sources</h3><ul class="src">' + (m.sources || []).map(([t, u]) => `<li>${u ? `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>` : esc(t)}</li>`).join('') + '</ul>';
+  }
+  if (nk.length) {
+    h += `<h3>${nk.length} parts</h3><div class="kids">${nk.slice(0, 80).map(k => `<button data-kid="${esc(k)}">${esc(node(m, k).title)}</button>`).join('')}</div>`;
+  }
+  $('#detail').innerHTML = h;
+}
+$('#detail').addEventListener('click', e => {
+  const t = e.target, m = M(), id = P().sel;
+  if (t.id === 'dmark') toggleMark(st.model, id);
+  else if (t.id === 'dopen') activate(id);
+  else if (t.id === 'dcopy') { const n = node(m, id); copy(n.slice ? moduleStr(n).weight : n.module, 'Module path copied'); }
+  else if (t.dataset.kid) reveal(st.model, t.dataset.kid);
+});
+
+function renderTree() {
+  const m = M(), p = P(), ex = st.expanded[st.model];
+  const onPath = new Set(path(m, p.sel).map(n => n.id));
+  const out = [];
+  const walk = (id, depth) => {
+    const n = node(m, id), ks = kids(m, n);
+    const open = !!ks.length && (ex.has(id) ? ex.get(id) : (depth === 0 || id === p.view || (onPath.has(id) && id !== p.sel)));
+    out.push(`<div class="tr${id === p.sel ? ' sel' : ''}${onPath.has(id) ? ' path' : ''}" role="treeitem" aria-expanded="${ks.length ? open : ''}" data-id="${esc(id)}" style="padding-left:${depth * 13}px">` +
+      `<button class="tw" data-tw="${esc(id)}" tabindex="-1" ${ks.length ? '' : 'style="visibility:hidden"'}>${open ? '▾' : '▸'}</button>` +
+      `<span class="dot" style="background:${kindColor(n)}"></span><span class="tt" title="${esc(n.code)}">${esc(n.title)}</span>` +
+      (isMarked(st.model, id) ? '<span class="st">★</span>' : '') + '</div>');
+    if (open) for (const k of ks) walk(k, depth + 1);
+  };
+  walk(m.root, 0);
+  const el = $('#tree');
+  if (!document.body.classList.contains('treeopen')) { el.innerHTML = ''; return; }
+  el.innerHTML = out.join('');
+  el.querySelector('.tr.sel')?.scrollIntoView({ block: 'nearest' });
+}
+function kindColor(n) {
+  return { attention: 'var(--f-att)', mlp: 'var(--f-mlp)', mod: 'var(--f-mod)', norm: 'var(--f-norm)', embed: 'var(--f-emb)', group: 'var(--f-grp)',
+    encoder: 'var(--f-enc)', dit: 'var(--strip)', qkv: 'var(--q)', op: 'transparent', block: 'var(--f-blk)' }[n.kind] || 'var(--f-linear)';
+}
+$('#tree').addEventListener('click', e => {
+  const tw = e.target.closest('[data-tw]');
+  const ex = st.expanded[st.model];
+  if (tw) {
+    const id = tw.dataset.tw;
+    const row = tw.closest('.tr');
+    ex.set(id, row.getAttribute('aria-expanded') !== 'true');
+    renderTree();
+    return;
+  }
+  const r = e.target.closest('.tr');
+  if (r) { reveal(st.model, r.dataset.id); if (innerWidth < 1180) toggleTree(false); }
+});
+
+function renderResearch() {
+  const list = st.research;
+  $('#rcount').textContent = list.length ? `(${list.length})` : '';
+  if (!list.length) {
+    $('#rlist').innerHTML = '<li><span class="empty">None yet. Use the star on any box, the button in the details panel, or press B.</span></li>';
+    return;
+  }
+  $('#rlist').innerHTML = list.map(r => {
+    const e = entry(r.model, r.id);
+    const cur = r.model === st.model && r.id === P().sel;
+    return `<li class="${cur ? 'cur' : ''}"><button class="go" data-model="${esc(r.model)}" data-id="${esc(r.id)}">${esc(e.title)}<span class="mtag">${esc(e.modelTitle)}</span></button>` +
+      `<button class="x" data-rm="${esc(e.uid)}" aria-label="Remove ${esc(e.title)}">×</button>` +
+      `<span class="rp">${esc(e.path)}</span>` +
+      `<code>${esc(e.weight_slice || (e.module ? e.component + '.' + e.module : (e.op_inside ? e.component + '.' + e.op_inside + ' (op inside)' : '')))}</code></li>`;
+  }).join('');
+}
+$('#rlist').addEventListener('click', e => {
+  const g = e.target.closest('.go');
+  if (g) { reveal(g.dataset.model, g.dataset.id); return; }
+  const x = e.target.closest('[data-rm]');
+  if (x) {
+    const i = st.research.findIndex(r => uid(r.model, r.id) === x.dataset.rm);
+    if (i >= 0) { st.research.splice(i, 1); save(); refreshMarks(); renderResearch(); renderDetail(); renderTree(); renderCtx(); }
+  }
+});
+function exportJSON() { return JSON.stringify(st.research.map(r => entry(r.model, r.id)), null, 2); }
+function exportPy() {
+  const rows = st.research.map(r => entry(r.model, r.id));
+  const py = v => v === null || v === undefined ? 'None' : JSON.stringify(v);
+  let s = '# Research targets exported from the architecture explorer.\n' +
+    '# component: attribute of the diffusers pipeline (pipe.transformer, pipe.text_encoder, ...)\n' +
+    '# module: name in getattr(pipe, component).named_modules(); weight_slice: rows/cols of that weight\n' +
+    '# op_inside: parameter-free step inside that module (hook the module and recompute)\n' +
+    'TARGETS = [\n';
+  for (const e of rows) {
+    s += `    dict(model=${py(e.model)}, component=${py(e.component)}, module=${py(e.module)}, weight_slice=${py(e.weight_slice)},\n` +
+      `         op_inside=${py(e.op_inside)}, original=${py(e.original)},\n         title=${py(e.title)}, path=${py(e.path)}),\n`;
+  }
+  s += ']\n\n' +
+    'def resolve(pipe, t):\n' +
+    '    """Return the nn.Module for a target (or the module that contains an op)."""\n' +
+    '    mods = dict(getattr(pipe, t["component"]).named_modules())\n' +
+    '    return mods[t["module"] or t["op_inside"]]\n';
+  return s;
+}
+let toastT = 0;
+function toast(msg) {
+  let t = $('.toast');
+  if (!t) { t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); document.body.appendChild(t); }
+  t.textContent = msg;
+  clearTimeout(toastT);
+  toastT = setTimeout(() => t.remove(), 1800);
+}
+function copy(text, msg) {
+  const fallback = () => {
+    const box = document.createElement('div');
+    box.className = 'copybox';
+    box.innerHTML = '<b>Copy this text (Ctrl/Cmd+C)</b><textarea readonly></textarea><button>Close</button>';
+    box.querySelector('textarea').value = text;
+    box.querySelector('button').onclick = () => box.remove();
+    document.body.appendChild(box);
+    box.querySelector('textarea').select();
+  };
+  try {
+    navigator.clipboard.writeText(text).then(() => toast(msg), fallback);
+  } catch (e) { fallback(); }
+}
+$('#cpjson').addEventListener('click', () => st.research.length ? copy(exportJSON(), `Copied ${st.research.length} targets as JSON`) : toast('No research targets yet'));
+$('#cppy').addEventListener('click', () => st.research.length ? copy(exportPy(), `Copied ${st.research.length} targets as Python`) : toast('No research targets yet'));
+let clrT = 0;
+$('#clr').addEventListener('click', e => {
+  const b = e.currentTarget;
+  if (!st.research.length) return;
+  if (b.dataset.armed) {
+    st.research = []; save(); refreshMarks(); renderResearch(); renderDetail(); renderTree(); renderCtx();
+    b.textContent = 'Clear'; delete b.dataset.armed;
+  } else {
+    b.dataset.armed = '1'; b.textContent = 'Confirm clear';
+    clearTimeout(clrT);
+    clrT = setTimeout(() => { b.textContent = 'Clear'; delete b.dataset.armed; }, 3000);
+  }
+});
+
+// ------------------------------------------------------------------------------------------------
+// search
+// ------------------------------------------------------------------------------------------------
+const hay = {};
+function index(k) {
+  if (hay[k]) return hay[k];
+  const m = MODELS[k];
+  hay[k] = m.nodes.filter(n => n.parent).map(n => {
+    const ps = path(m, n.id).slice(1);
+    return { id: n.id, depth: ps.length, t: (n.title + ' ' + n.code).toLowerCase(),
+      all: (ps.map(x => x.title + ' ' + x.code).join(' ') + ' ' + (n.module || '') + ' ' + (n.orig ? n.orig.key : '')).toLowerCase() };
+  });
+  return hay[k];
+}
+let hits = [], hitI = 0;
+function search(q) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [];
+  const out = [];
+  for (const r of index(st.model)) {
+    if (!terms.every(t => r.all.includes(t))) continue;
+    const score = terms.filter(t => r.t.includes(t)).length * 10 - r.depth * 0.5;
+    out.push({ r, score });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, 50).map(x => x.r.id);
+}
+function renderHits() {
+  const m = M(), box = $('#results');
+  if (!hits.length) { box.innerHTML = $('#q').value.trim() ? '<button disabled>No match in ' + esc(m.title) + '</button>' : ''; box.hidden = !$('#q').value.trim(); return; }
+  box.innerHTML = hits.map((id, i) => {
+    const n = node(m, id);
+    return `<button data-id="${esc(id)}" class="${i === hitI ? 'on' : ''}">${esc(n.title)} <span class="mono" style="color:var(--mute)">${esc(n.code)}</span><small>${esc(path(m, id).slice(1, -1).map(x => x.title).join(' › '))}</small></button>`;
+  }).join('');
+  box.hidden = false;
+}
+let qT = 0;
+$('#q').addEventListener('input', e => { clearTimeout(qT); qT = setTimeout(() => { hits = search(e.target.value); hitI = 0; renderHits(); }, 90); });
+$('#q').addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown') { hitI = Math.min(hits.length - 1, hitI + 1); renderHits(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp') { hitI = Math.max(0, hitI - 1); renderHits(); e.preventDefault(); }
+  else if (e.key === 'Enter') { if (hits[hitI]) { reveal(st.model, hits[hitI]); $('#results').hidden = true; e.target.blur(); } }
+  else if (e.key === 'Escape') { $('#results').hidden = true; e.target.blur(); }
+});
+$('#results').addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) { reveal(st.model, b.dataset.id); $('#results').hidden = true; } });
+document.addEventListener('click', e => { if (!e.target.closest('.search')) $('#results').hidden = true; });
+
+// ------------------------------------------------------------------------------------------------
+// canvas interaction: click, pan, zoom, keys
+// ------------------------------------------------------------------------------------------------
+let drag = null;
+svg.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  drag = { x: e.clientX, y: e.clientY, vb: { ...vb }, moved: false, id: e.pointerId };
+});
+svg.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+  if (!drag.moved) { drag.moved = true; svg.classList.add('panning'); try { svg.setPointerCapture(drag.id); } catch (err) { /* ignore */ } }
+  const r = svg.getBoundingClientRect();
+  vb = { ...drag.vb, x: drag.vb.x - dx * drag.vb.w / r.width, y: drag.vb.y - dy * drag.vb.h / r.height };
+  userZoomed = true;
+  applyVB();
+});
+const endDrag = () => { svg.classList.remove('panning'); setTimeout(() => { drag = null; }, 0); };
+svg.addEventListener('pointerup', endDrag);
+svg.addEventListener('pointercancel', endDrag);
+svg.addEventListener('click', e => {
+  if (drag && drag.moved) return;
+  const g = e.target.closest('.box');
+  if (!g) return;
+  if (e.target.closest('[data-star]')) { toggleMark(st.model, g.dataset.id); return; }
+  activate(g.dataset.id);
+});
+svg.addEventListener('keydown', e => {
+  const g = e.target.closest && e.target.closest('.box');
+  if (g && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); activate(g.dataset.id); }
+});
+function zoomAt(f, cx, cy) {
+  const r = svg.getBoundingClientRect();
+  const px = vb.x + (cx - r.left) / r.width * vb.w, py = vb.y + (cy - r.top) / r.height * vb.h;
+  const w = Math.min(Math.max(vb.w * f, 200), 40000), s = w / vb.w;
+  vb = { x: px - (px - vb.x) * s, y: py - (py - vb.y) * s, w, h: vb.h * s };
+  userZoomed = true;
+  applyVB();
+}
+svg.addEventListener('wheel', e => { e.preventDefault(); zoomAt(Math.exp(e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
+$('#zin').addEventListener('click', () => { const r = svg.getBoundingClientRect(); zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); });
+$('#zout').addEventListener('click', () => { const r = svg.getBoundingClientRect(); zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); });
+$('#fit').addEventListener('click', () => { if (cur) { userZoomed = false; animateVB(fitBox(cur.lay.bounds), 250); } });
+$('#up').addEventListener('click', up);
+$('#ov').addEventListener('click', () => { setMode(st.mode === 'overview' ? 'detail' : 'overview'); renderAll(); });
+document.addEventListener('keydown', e => {
+  if (e.target.closest && e.target.closest('input, textarea')) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key;
+  if (k === 'Escape' || k === 'Backspace') { if (pop) closePop(); else up(); e.preventDefault(); }
+  else if (k === 'ArrowRight' || k === 'ArrowDown') { siblingStep(1); e.preventDefault(); }
+  else if (k === 'ArrowLeft' || k === 'ArrowUp') { siblingStep(-1); e.preventDefault(); }
+  else if (k === ']') blockStep(1);
+  else if (k === '[') blockStep(-1);
+  else if (k === 'Enter' && !(e.target.closest && e.target.closest('button,.box'))) { const m = M(), p = P(); if (kids(m, node(m, p.sel)).length && p.sel !== p.view) activate(p.sel); }
+  else if (k === 'b' || k === 'B') toggleMark(st.model, P().sel);
+  else if (k === 'o' || k === 'O') { setMode(st.mode === 'overview' ? 'detail' : 'overview'); renderAll(); }
+  else if (k === 'f' || k === 'F') $('#fit').click();
+  else if (k === 't' || k === 'T') toggleTree();
+  else if (k === '/') { $('#q').focus(); e.preventDefault(); }
+});
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => { if (cur && !userZoomed) { vb = readableBox(cur.lay); applyVB(); } });
+  ro.observe(svg);
+}
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (MODELS[h] && h !== st.model) switchModel(h); });
+
+// ------------------------------------------------------------------------------------------------
+function renderAll(opts) {
+  renderModels();
+  renderCanvas(opts);
+  renderCtx();
+  renderCrumbs();
+  renderDetail();
+  renderTree();
+  renderResearch();
+}
+function start(d) {
+  $('#loading')?.remove();
+  if (!ORDER.length) { document.body.insertAdjacentHTML('beforeend', '<p style="padding:20px">No architecture data found (data/*.js).</p>'); return; }
+  load(d);
+  setMode('detail');
+  if (innerWidth >= 1700) document.body.classList.add('treeopen');
+  renderAll();
+  window.claude?.hot?.snapshot?.(() => ({ model: st.model, per: st.per, research: st.research }));
+}
+const hot = window.claude?.hot;
+if (hot && hot.ready) hot.ready(start); else start(hot?.data ?? {});
+window.__archx = { st, MODELS, node, kids, path, activate, goView, reveal, switchTo, siblingStep, blockStep, toggleMark, exportJSON, exportPy, search, up, layoutOf, entry };
+}
